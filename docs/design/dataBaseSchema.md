@@ -60,6 +60,9 @@ A recurring work schedule owned by a department.
 | `end_time` | Scheduled end |
 | `working_days` | Days the shift runs |
 | `grace_period` | Allowed lateness |
+| `check_in_opens_before` | Minutes before `start_time` the check-in session opens, default 15 |
+| `check_out_opens_after` | Minutes after `end_time` the check-out session opens, default 0 |
+| `session_duration` | Session duration in minutes, default 30 |
 
 ### `shift_assignment`
 
@@ -110,25 +113,27 @@ A date range when an employee is excused.
 
 ### `session`
 
-One occurrence of a shift on a date.
+One check-in or check-out session for a shift on a date.
 
 | Field | Description |
 |---|---|
 | `id` | Primary key |
 | `shift_id` | FK shift |
 | `date` | Day the shift starts |
+| `type` | `in` or `out` |
 | `opening_time` | Full timestamp |
-| `close_time` | Full timestamp, nullable until closed |
-| `status` | open, closed, pending_review, approved or finalized_unreviewed |
+| `close_time` | Full timestamp, planned closing time (required) |
+| `status` | scheduled, open, closed, pending_review, approved or finalized_unreviewed |
 
 ### `record`
 
-An employee's result for a session.
+An employee's result for a shift on a date (one record per person per day).
 
 | Field | Description |
 |---|---|
 | `id` | Primary key |
-| `session_id` | FK session |
+| `shift_id` | FK shift |
+| `date` | Day the shift starts |
 | `employee_id` | FK employee |
 | `status` | absent, present, late or on_leave |
 | `check_in_at` | Nullable |
@@ -183,20 +188,29 @@ A history of changes.
 
 ## Constraints
 
-- Unique: `user.email`, `user.employee_id` (when set), `biometrics.employee_id`, `session (shift_id, date)`, `record (session_id, employee_id)`
+- Unique: `user.email`, `user.employee_id` (when set), `biometrics.employee_id`, `session (shift_id, date, type)`, `record (employee_id, shift_id, date)`
 - An employee has at most one shift assignment on any date.
 - Leave ranges for one employee do not overlap.
 - Substitutions for one shift do not overlap. The substitute is a user with the `shift_manager` role.
 - `end_date` is never before `start_date`.
+- `attendance_event.type` must match the referenced `session.type`.
+- A manual entry attaches to that day's session of the same `type`.
 - Manual events require `created_by` and `reason`, and have no `device_id`. Face events require `device_id`.
 
 ## Rules
 
 - Events are never edited or deleted. Records may be corrected, with an audit entry.
-- A record is created on the first check-in. When a session closes, a job adds missing records (`absent` or `on_leave`) and never overwrites existing ones.
+- A record is created on the first check-in. When the check-in session closes, a job adds missing records (`absent` or `on_leave`) for that shift and date and never overwrites existing ones.
+- Repeated scans in either session are ignored; the first scan counts.
+- A check-out with no check-in saves `check_out_at`, keeps `status` as `absent`, and is flagged as incomplete (derived, not a new status).
+- When the check-out session closes, records missing either a check-in or a check-out are flagged as incomplete (derived, not a new status).
+- A session's `opening_time` and `close_time` are calculated from `shift.check_in_opens_before`, `shift.check_out_opens_after` and `shift.session_duration` when a job creates the next day's sessions as `scheduled`. Rerunning the job must not create duplicates (enforced by unique `(shift_id, date, type)`).
+- Another job moves sessions to `open` at `opening_time` and `closed` at `close_time`. Absence processing runs when the check-in session closes.
+- Scans are accepted only while a session is `open`.
+- The shift manager can edit `opening_time` and `close_time` of a `scheduled` session, and only `close_time` of an `open` session. Changing shift settings affects only sessions not yet created. Every change to shift settings or session times is audited.
 - The expected employees are those assigned to the shift on `session.date`.
-- A night shift's `session.date` is the day it starts. Opening and close times are full timestamps.
+- For night shifts, both the `in` and `out` sessions (and `record.date`) use the day the shift starts. Opening and close times are full timestamps.
 - `biometrics.encrypted_data` is an encrypted embedding, not a hash or photo. It is deleted when the employee leaves.
 
-- A session's manager is the substitute whose range includes `session.date`, otherwise `shift.manager_id`. A substitute has the same permissions and self-attendance limits for those sessions only.
+- Each session's manager is the substitute whose range includes `session.date`, otherwise `shift.manager_id`. A substitute has the same permissions and self-attendance limits for those sessions only.
 - A permanent change replaces `shift.manager_id` and is audited.

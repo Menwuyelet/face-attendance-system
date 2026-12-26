@@ -41,17 +41,17 @@ Manual attendance is slow to collect, hard to verify and hard to correct with ac
 
 **Enrollment.** GM/HR registers the employee, records consent, enrolls the face and assigns a shift.
 
-**Check-in and check-out.** A session opens and closes on the shift’s schedule or by the shift manager’s action. It must not depend on the manager being present. Every method produces the same attendance event: employee, time, method and device.
+**Check-in and check-out.** Each shift has two sessions per day: a check-in session and a check-out session. A job creates the next day's sessions as `scheduled`, calculating opening and planned closing times from the shift's timing settings (`check_in_opens_before` default 15 min, `check_out_opens_after` default 0 min, `session_duration` default 30 min). Rerunning the job must not create duplicates. The shift manager can configure those settings (affecting only sessions not yet created), edit the times of a `scheduled` session, or edit the closing time of an `open` session, with every change audited. Another job moves sessions to `open` at `opening_time` and `closed` at `close_time`, without depending on the manager being present (the manager can still act manually). Scans are accepted only while a session is `open`, and the open session's type classifies the scan. Every method produces the same attendance event: employee, time, method and device, attached to the session of the same type.
 
 **Face capture.** A web page on the department’s tablet shows a live camera preview and detects faces in the browser. When one face is close enough and steady, it sends a single photo over HTTPS without a button press. It waits for that face to leave before capturing again, and shows the result on screen. With several faces in view, it asks for one person at a time. The server does all recognition and discards the photo afterwards.
 
-**Absence.** When a session closes, a background job marks employees with no check-in and no leave as absent, then sends the session for review.
+**Absence and incomplete check-outs.** When the check-in session closes, a background job marks anyone without a check-in as absent or on leave, then sends the session for review. When the check-out session closes, records missing either a check-in or a check-out (including a check-out with no check-in, which saves the check-out time and keeps status absent) are flagged as incomplete (derived, not a new status), and the session is sent for review.
 
 **Leave.** The shift manager records a date range for an employee. Absence processing treats those days as on leave. No job is needed to remove the mark when the range ends.
 
-**Session review.** The whole session is reviewed, not individual records:
+**Session review.** Each check-in and check-out session is reviewed separately as a whole, not individual records:
 
-`Open → Closed → Pending review → Approved` or `Finalized unreviewed`
+`Scheduled → Open → Closed → Pending review → Approved` or `Finalized unreviewed`
 
 If nobody acts within 48 hours, the system sets `Finalized unreviewed`. GM/HR can still correct records, with a reason and history.
 
@@ -73,7 +73,7 @@ If nobody acts within 48 hours, the system sets `Finalized unreviewed`. GM/HR ca
 - A shift manager records their own attendance only through a capture device. They cannot manually create or change their own attendance or leave. GM/HR does this.
 - The manager’s session approval includes their own captured record. GM/HR can filter for manager records.
 - Each shift has working days and a grace period for lateness.
-- A night shift belongs to the date it starts, even when it ends the next day.
+- A night shift belongs to the date it starts, even when it ends the next day; both its check-in and check-out sessions use that date.
 - Every correction records who changed what, when and why.
 
 ## Failure cases
@@ -81,8 +81,9 @@ If nobody acts within 48 hours, the system sets `Finalized unreviewed`. GM/HR ca
 | Case | Behavior |
 | --- | --- |
 | Face not recognized | Retry, then manual entry |
-| Scanned twice | The first check-in counts and repeats are ignored |
+| Scanned twice | The first scan counts in either session and repeats are ignored |
 | Forgot to check out | Flag as incomplete, never guess a time |
+| Check-out with no check-in | Save check-out time, keep status absent, and flag as incomplete (derived, not a new status) |
 | Camera offline | Manual entry with the real time and a reason |
 | Check-in while on leave | Keep both facts and flag the conflict for review. GM/HR resolves a manager’s own conflict |
 | Leave recorded after an absence | Change the record to on leave and keep the history |
