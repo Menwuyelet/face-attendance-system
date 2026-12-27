@@ -2,7 +2,7 @@
 
 Version 1.0 · 26 December 2026
 
-Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Decisions](decisions.md)
+Related documents: [PRD](prd.md) · [Data model](data-model.md) · [API](api.md) · [Decisions](decisions.md) · [Schema (DBML)](schema.dbml)
 
 ## 1. Overview
 
@@ -74,43 +74,46 @@ sequenceDiagram
     end
 ```
 
-The photo is discarded after the request. Scans are accepted only while a session is `open`, and the type of the open session (`in` or `out`) classifies the scan. In either session, the first scan counts and repeats are ignored. A check-out with no check-in saves `check_out_at`, keeps `status` as `absent`, and is flagged as incomplete (derived, not a new status). A unique constraint on `record (employee_id, shift_id, date)` keeps one record per employee per shift per day.
+The photo is discarded after the request. Scans are accepted only while a session is `open`, and the type of the open session (`in` or `out`) classifies the scan. In either session, the first scan counts and repeats are ignored. Lateness is always measured from `shift.start_time`; arriving exactly at `start_time + grace_period` is `present`. A check-in while on leave sets `status` to `present` or `late`, with the conflict derived from `leave`. A check-out with no check-in saves `check_out_at`, keeps `status` as `absent` (or `on_leave` if already on leave), and is flagged as incomplete. A record is incomplete **only** when exactly one of `check_in_at` and `check_out_at` is set (derived, not a new status). All timestamps are stored in UTC; shift dates are computed in one organization time zone. A unique constraint on `record (employee_id, shift_id, date)` keeps one record per employee per shift per day.
 
 ## 5. Session lifecycle
 
-Each shift has two sessions per day (`in` and `out`). Both use the date the shift starts (including night shifts) and follow this lifecycle separately:
+Each shift has two sessions per day (`in` and `out`). Both always use the date the shift starts (even for night shifts where check-in opens the day before or check-out falls on a non-working day) and follow this lifecycle separately. A shift's `in` and `out` sessions must not overlap.
 
 ```mermaid
 stateDiagram-v2
     [*] --> scheduled
-    scheduled --> open: schedule job at opening_time
-    open --> closed: schedule job at close_time or manager
+    scheduled --> open: schedule job at opening_time or manual open
+    open --> closed: schedule job at close_time or manual close
+    scheduled --> pending_review: missed session (opened_at empty, no auto-absences)
     closed --> pending_review: post-close processing completes
     pending_review --> approved: manager approves
-    pending_review --> finalized_unreviewed: 48 hours pass
+    pending_review --> finalized_unreviewed: 48 hours after pending_review_at
     approved --> [*]
     finalized_unreviewed --> [*]
 ```
 
-Each session is reviewed separately as a whole. GM/HR can still correct records afterwards, with a reason and an audit entry.
+Each session is reviewed separately as a whole by its manager (`hr` cannot approve; the regular manager cannot see substituted sessions). Manual open/close keeps planned `opening_time` and `close_time` unchanged and stores actual times in `opened_at` and `closed_at`. Approval sets `approved_by` and `approved_at`, closing sets `closed_at`, and entering `pending_review` sets `pending_review_at`. GM/HR can still correct records afterwards, with a reason and an audit entry.
 
 ## 6. Background jobs
 
 | Job | Trigger |
 |---|---|
 | Create next day's check-in and check-out sessions as `scheduled` (idempotent; no duplicates on rerun) | Daily schedule |
-| Move sessions to `open` and `closed` | `opening_time` / `close_time` (manager may edit times while `scheduled`, or `close_time` while `open`; edits audited) |
-| Mark absent and on leave | Check-in session closes |
-| Send check-out session for review (incomplete records are derived: missing check-in or check-out) | Check-out session closes |
-| Finalize unreviewed sessions | 48 hours without review (per session) |
+| Move sessions to `open` and `closed` | `opening_time` / `close_time` (sets `opened_at` / `closed_at`; `mgr` or `hr` may edit times while `scheduled`, or `close_time` while `open`—no past times, no overlap—or act manually; edits audited) |
+| Mark absent and on leave | Check-in session closes (never overwrites existing records; skipped for deactivated employees from `deactivated_at` date; sets `pending_review_at`) |
+| Send check-out session for review (incomplete is derived: exactly one of `check_in_at` and `check_out_at` is set) | Check-out session closes (sets `pending_review_at`) |
+| Finalize unreviewed sessions | 48 hours after `pending_review_at` (per session) |
 
-Biometric data is deleted immediately by the API when an employee leaves.
+Biometric data is deleted immediately by the API when an employee is deactivated (`deactivated_at` set, active assignment ended that day, existing records kept, no new absences from that date), and consent withdrawal deletes biometrics and clears `consent_date` (audited). Refresh-token revocation uses Simple JWT `token_blacklist` in PostgreSQL; one-time passwords do not expire in version 1, and admins can unarchive users (the email stays reserved while archived). Leave changes only switch `absent` and `on_leave` in the same transaction (audited), leaving `present`/`late` flagged as a conflict; after the check-in session is `approved` or `finalized_unreviewed`, only `hr` can change leave. A manual check-in after absence marking updates the record from `absent` to `present` or `late` using `occurred_at` (audited; manual entry timestamps cannot be in the future, must be within 24 hours after check-in opens, and check-out must be after check-in). Employees can only join shifts in their own department.
 
 ## 7. Failure handling
 
 | Failure | Handling |
 |---|---|
 | Session-creation job runs more than once | Unique constraint on `session (shift_id, date, type)` prevents duplicates |
+| Missing session | No auto-create; `POST /sessions` sets `scheduled`, `open`, or `closed` based on current time |
+| Worker outage prevents session from opening | Session moves to `pending_review` with no automatic absences and is shown as missed (`opened_at` is empty) |
 | Worker stops during absence marking | The task is acknowledged only after it finishes, so it runs again. Inserts and the status change share one transaction, and existing records are never overwritten |
 | Two scans arrive together | The unique constraint on `record (employee_id, shift_id, date)` keeps one record |
 | Approval and 48-hour job collide | Only a `pending_review` session can change status, checked while its row is locked |

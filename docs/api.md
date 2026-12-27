@@ -2,7 +2,7 @@
 
 Version 1.0 · 27 December 2026
 
-Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture](architecture.md) · [Decisions](decisions.md)
+Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture](architecture.md) · [Decisions](decisions.md) · [Schema (DBML)](schema.dbml)
 
 ## 1. Conventions
 
@@ -21,13 +21,13 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 | Capture device | device | Submitting scans for its department |
 
 - A mgr sees and changes only data belonging to sessions they manage, as regular manager or substitute: sessions, records, events, shifts, employees, leave and reports. Employee and leave access covers people assigned to those sessions.
-- A substitute's access is limited to sessions within the substitution dates.
+- A substitute's access is limited to sessions within the substitution dates. The regular manager cannot see those sessions (`404`).
 - Lists are filtered to the caller's scope. Requests for anything outside it return 404.
 - A mgr cannot manually create or change their own attendance or leave.
 - A mgr can add manual entries until a session is `approved` or `finalized_unreviewed`. After that, only hr can.
 - Only the session's manager can approve it. When the manager is unavailable, hr assigns a substitute or corrects records.
-- Users are archived, never deleted. An archived user cannot sign in.
-- A user who must change their password can do nothing else until they have.
+- Users are archived, never deleted. An archived user cannot sign in, and their email stays reserved. An admin can unarchive a user.
+- A user who must change their password can do nothing else until they have. One-time passwords do not expire in version 1.
 
 ## 3. Errors
 
@@ -54,8 +54,9 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 | POST `/auth/change-password` | any user | Required at first login |
 | GET `/me` | any user | Own profile and role |
 | GET, POST `/users` | admin | List, or create with a one-time password |
-| POST `/users/{id}/archive` | admin | Archive the account and revoke its tokens. No delete |
-| POST `/users/{id}/reset-password` | admin | Issue a new one-time password |
+| POST `/users/{id}/archive` | admin | Archive the account and revoke its tokens. No delete (email stays reserved) |
+| POST `/users/{id}/unarchive` | admin | Restore an archived user account |
+| POST `/users/{id}/reset-password` | admin | Issue a new one-time password (does not expire in version 1) |
 
 ### 4.2 Departments and employees
 
@@ -63,13 +64,13 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 |---|---|---|
 | GET `/departments` | admin, hr, mgr | List |
 | POST `/departments`, PATCH `/departments/{id}` | hr | Create or rename |
-| GET `/employees` | admin, hr, mgr | List, with `department`, `shift`, `enrolled`, `active` filters. Admin sees names and departments only |
+| GET `/employees` | admin, hr, mgr | List, with `department`, `shift`, `enrolled`, `active` (derived from `deactivated_at` being null) filters. Admin sees names and departments only |
 | POST `/employees` | hr | Create |
 | GET, PATCH `/employees/{id}` | hr | View or edit |
-| POST `/employees/{id}/deactivate` | hr | Mark as left and delete biometrics immediately |
+| POST `/employees/{id}/deactivate` | hr | Set `deactivated_at`, delete biometrics immediately, end active shift assignment that day, keep existing records, and add no new absences from that date |
 | PUT `/employees/{id}/biometrics` | admin | Multipart image and consent. Enroll or replace |
-| DELETE `/employees/{id}/biometrics` | admin | Withdraw consent and delete |
-| GET, POST `/employees/{id}/shift-assignments` | hr | History, or assign from a date |
+| DELETE `/employees/{id}/biometrics` | admin | Withdraw consent, delete face data, and clear `consent_date` (audited) |
+| GET, POST `/employees/{id}/shift-assignments` | hr | History, or assign from a date (same department only; starts the next day at the earliest) |
 | PATCH `/shift-assignments/{id}` | hr | End or correct an assignment |
 
 ### 4.3 Shifts and substitutions
@@ -78,7 +79,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 |---|---|---|
 | GET `/shifts` | hr, mgr | List |
 | POST `/shifts`, PATCH `/shifts/{id}` | hr | Create or edit, including the manager |
-| PATCH `/shifts/{id}/session-settings` | hr, mgr | Opening offsets and duration |
+| PATCH `/shifts/{id}/session-settings` | hr, mgr | Opening offsets, duration, and `grace_period` (`grace_period < session_duration - check_in_opens_before`; rejects settings that would overlap `in` and `out` sessions) |
 | GET, POST `/shifts/{id}/substitutions` | hr | Temporary manager cover |
 | PATCH, DELETE `/substitutions/{id}` | hr | Change, or cancel one not yet started |
 
@@ -95,22 +96,22 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 | Method and path | Who | Purpose |
 |---|---|---|
 | GET `/sessions` | hr, mgr | Filter by shift, date, type, status |
-| POST `/sessions` | hr, mgr | Create one the job missed |
+| POST `/sessions` | hr, mgr | Create one the job missed (no auto-create). Body: `shift_id`, `date`, `type`, optional `opening_time`, `close_time`. Sets `scheduled`, `open`, or `closed` based on current time. Duplicate returns 409 |
 | GET `/sessions/{id}` | hr, mgr | Details with records and events |
-| PATCH `/sessions/{id}` | mgr, hr | Edit times of a `scheduled` session, or `close_time` of an `open` one |
-| POST `/sessions/{id}/open`, `/close` | mgr, hr | Act before the schedule does |
+| PATCH `/sessions/{id}` | mgr, hr | Edit times of a `scheduled` session, or `close_time` of an `open` one (`close_time > opening_time`; no new times in the past—use `/close` to close now; rejects overlap with the shift's other session) |
+| POST `/sessions/{id}/open`, `/close` | mgr, hr | Act before the schedule does (keeps planned `opening_time`/`close_time`; stores actual times in `opened_at`/`closed_at`) |
 | POST `/sessions/{id}/approve` | mgr | Approve the whole session |
-| POST `/sessions/{id}/manual-entries` | mgr, hr | `employee_id`, `occurred_at`, `reason`. A mgr cannot enter their own, or enter any after the session is `approved` or `finalized_unreviewed` (409). hr can |
-| GET `/records` | hr, mgr | Filter by date, employee, shift, `incomplete` |
+| POST `/sessions/{id}/manual-entries` | mgr, hr | `employee_id`, `occurred_at`, `reason`. `occurred_at` cannot be in the future, must be within 24 hours after check-in opens, and check-out must be after check-in. A manual check-in after absence marking sets `check_in_at` and updates `absent` to `present` or `late` using `occurred_at` (audited). A mgr cannot enter their own, or enter any after the session is `approved` or `finalized_unreviewed` (409). hr can |
+| GET `/records` | hr, mgr | Filter by date, employee, shift, `incomplete`, `is_manager` |
 | PATCH `/records/{id}` | hr | Correct status or times, `reason` required |
 
 ### 4.6 Leave, reports and audit
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET, POST `/leaves` | hr, mgr | List or record. A mgr cannot record their own. Overlap returns 409 |
-| PATCH, DELETE `/leaves/{id}` | hr, mgr | Change or cancel, same self restriction |
-| GET `/reports/attendance.csv` | hr, mgr | By date range and department |
+| GET, POST `/leaves` | hr, mgr | List or record. Only switches `absent` and `on_leave` in the same transaction (audited); `present`/`late` stays flagged as a conflict. After the check-in session is `approved` or `finalized_unreviewed`, only `hr` can change it. A mgr cannot record their own. Overlap returns 409 |
+| PATCH, DELETE `/leaves/{id}` | hr, mgr | Change or cancel, same self and post-approval restrictions. Overlap on PATCH returns 409. Deleting or shortening reverses `on_leave` records back to `absent` (audited) |
+| GET `/reports/attendance.csv` | hr, mgr | By date range and department (`mgr` sees own managed sessions only) |
 | GET `/audit` | hr, admin | Filter by entity, actor, date. admin sees only user and device entries |
 
 ## 5. Key operations
@@ -144,7 +145,7 @@ Success, 200:
 | 422 | `no_face`, `multiple_faces`, `poor_quality` or `not_recognized` |
 | 429 | Too many requests |
 
-Matching covers employees in all open sessions of the device's department. The matched employee's shift selects the session. A scan by an employee on leave is recorded and flagged `on_leave`.
+Matching covers employees in all open sessions of the device's department. The matched employee's shift selects the session. Possible `flags` include `on_leave` (a check-in while on leave sets `present` or `late` and derives the conflict from `leave`; a check-out with no check-in leaves `on_leave` unchanged) and `incomplete` (a check-out with no check-in keeps `status` as `absent` or `on_leave`; a record is incomplete only when exactly one of `check_in_at` and `check_out_at` is set).
 
 ### 5.2 Approve a session
 
@@ -154,8 +155,8 @@ Success, 200: the session with status `approved`.
 
 | Status | When |
 |---|---|
-| 403 | Caller can view the session but is not its manager on that date |
-| 404 | Session is outside the caller's scope |
+| 403 | Caller can view the session (e.g. `hr`) but is not its manager on that date |
+| 404 | Session is outside the caller's scope (including a regular manager viewing a substituted session) |
 | 409 | Status is not `pending_review` |
 
 The session row is locked during the change. If two requests, or a request and the 48-hour job, arrive together, only the first succeeds.
