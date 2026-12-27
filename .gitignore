@@ -1,1 +1,6 @@
 /plan
+/backend/venv
+.env
+__pycache__/
+*.py[cod]
+/backend/db.sqlite3
