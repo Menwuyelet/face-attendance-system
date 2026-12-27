@@ -2,6 +2,7 @@ import uuid
 
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
 from django.db import models
+from django.db.models.functions import Lower
 
 
 class Department(models.Model):
@@ -40,6 +41,9 @@ class Employee(models.Model):
 
 class UserManager(BaseUserManager):
     use_in_migrations = True
+
+    def get_by_natural_key(self, username: str):
+        return self.get(**{self.model.USERNAME_FIELD: username.strip().lower()})
 
     def _create_user(self, email: str, password: str | None, role: str, **extra_fields):
         if not email:
@@ -107,6 +111,18 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     class Meta:
         ordering = ['email']
+        constraints = [
+            models.UniqueConstraint(Lower('email'), name='user_email_ci_unique'),
+            models.CheckConstraint(
+                condition=models.Q(role__in=['system_admin', 'hr', 'shift_manager']),
+                name='user_role_valid',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.email is not None:
+            self.email = self.email.strip().lower()
+        super().save(*args, **kwargs)
 
     @property
     def is_active(self) -> bool:
