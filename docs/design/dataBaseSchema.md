@@ -24,6 +24,8 @@ A person who can sign in.
 | `employee_id` | FK employee, nullable, unique |
 | `password_hash` | Hashed password |
 | `role` | system_admin, hr or shift_manager |
+| `archived_at` | Nullable, when the user was archived |
+| `must_change_password` | Default true |
 
 ### `employee`
 
@@ -200,6 +202,7 @@ A history of changes.
 ## Rules
 
 - Events are never edited or deleted. Records may be corrected, with an audit entry.
+- Users are archived, never deleted.
 - A record is created on the first check-in. When the check-in session closes, a job adds missing records (`absent` or `on_leave`) for that shift and date and never overwrites existing ones.
 - Repeated scans in either session are ignored; the first scan counts.
 - A check-out with no check-in saves `check_out_at`, keeps `status` as `absent`, and is flagged as incomplete (derived, not a new status).

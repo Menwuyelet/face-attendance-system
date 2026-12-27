@@ -31,7 +31,7 @@ Manual attendance is slow to collect, hard to verify and hard to correct with ac
 
 | Role | Can do |
 | --- | --- |
-| System admin | Operate the system, manage user accounts and devices |
+| System admin | Operate the system, manage user accounts and devices, record consent and enroll faces |
 | GM/HR | See all departments and shifts, register employees, assign shifts and shift managers, handle managers’ manual entries and leave, correct records |
 | Shift manager (DM) | Run sessions for assigned shifts, set check-in and check-out times, enter manual attendance and leave for others, review sessions |
 | Capture device | Send captured data only. It has its own revocable key tied to a department |
@@ -39,7 +39,7 @@ Manual attendance is slow to collect, hard to verify and hard to correct with ac
 
 ## Core workflows
 
-**Enrollment.** GM/HR registers the employee, records consent, enrolls the face and assigns a shift.
+**Enrollment.** GM/HR registers the employee and assigns a shift. The system admin then records consent and enrolls the face.
 
 **Check-in and check-out.** Each shift has two sessions per day: a check-in session and a check-out session. A job creates the next day's sessions as `scheduled`, calculating opening and planned closing times from the shift's timing settings (`check_in_opens_before` default 15 min, `check_out_opens_after` default 0 min, `session_duration` default 30 min). Rerunning the job must not create duplicates. The shift manager can configure those settings (affecting only sessions not yet created), edit the times of a `scheduled` session, or edit the closing time of an `open` session, with every change audited. Another job moves sessions to `open` at `opening_time` and `closed` at `close_time`, without depending on the manager being present (the manager can still act manually). Scans are accepted only while a session is `open`, and the open session's type classifies the scan. Every method produces the same attendance event: employee, time, method and device, attached to the session of the same type.
 
