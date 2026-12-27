@@ -7,7 +7,7 @@ Related documents: [PRD](prd.md) · [Architecture](architecture.md) · [API](api
 
 ## Overview
 
-This document defines the database for the attendance tracking system. Fields are not null unless marked nullable. FK means foreign key. All timestamps are stored in UTC (`timestamptz`); shift dates are computed in one organization time zone.
+This document defines the database for the attendance tracking system. Fields are not null unless marked nullable. FK means foreign key. Primary keys are UUIDs (including foreign keys and `audit.entity_id`); Django Simple JWT's `token_blacklist` tables keep their own integer IDs, with `user_id` as UUID. All timestamps are stored in UTC (`timestamptz`); shift dates are computed in one organization time zone.
 
 ## Entity relationship diagram
 
@@ -229,7 +229,7 @@ Refresh-token revocation uses Django Simple JWT's `token_blacklist` tables in Po
 - Manual entry `occurred_at` cannot be in the future, must be within 24 hours after check-in opens, and a check-out must be after check-in.
 - Repeated scans in either session are ignored; the first scan counts.
 - A check-in while on leave sets `status` to `present` or `late`; the conflict is derived from `leave`.
-- A check-out with no check-in saves `check_out_at`, keeps `status` as `absent` (or `on_leave` if already on leave), and is flagged as incomplete.
+- A check-out with no check-in saves `check_out_at`, keeps `status` as `absent` (or `on_leave` if already on leave), and is flagged as incomplete. If the check-in session was missed (`opened_at` empty), a check-out creates the record as `present`, flagged `incomplete`, not `absent`.
 - A record is incomplete **only** when exactly one of `check_in_at` and `check_out_at` is set (derived, not a new status).
 - Leave changes only switch `absent` and `on_leave` in the same transaction, with an audit entry; `present` or `late` stays and is flagged as a conflict. Deleting or shortening leave reverses `on_leave` back to `absent` (audited). After the check-in session is `approved` or `finalized_unreviewed`, only `hr` can change leave for that day.
 - A session's `opening_time` and `close_time` are calculated from `shift.check_in_opens_before`, `shift.check_out_opens_after` and `shift.session_duration` when a job creates the next day's sessions as `scheduled`. Rerunning the job must not create duplicates (enforced by unique `(shift_id, date, type)`). Missing sessions are not auto-created; manually created sessions start as `scheduled`, `open`, or `closed` based on current time.

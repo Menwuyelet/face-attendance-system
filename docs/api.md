@@ -145,7 +145,7 @@ Success, 200:
 | 422 | `no_face`, `multiple_faces`, `poor_quality` or `not_recognized` |
 | 429 | Too many requests |
 
-Matching covers employees in all open sessions of the device's department. The matched employee's shift selects the session. Possible `flags` include `on_leave` (a check-in while on leave sets `present` or `late` and derives the conflict from `leave`; a check-out with no check-in leaves `on_leave` unchanged) and `incomplete` (a check-out with no check-in keeps `status` as `absent` or `on_leave`; a record is incomplete only when exactly one of `check_in_at` and `check_out_at` is set).
+Matching covers employees in all open sessions of the device's department. The matched employee's shift selects the session. Possible `flags` include `on_leave` (a check-in while on leave sets `present` or `late` and derives the conflict from `leave`; a check-out with no check-in leaves `on_leave` unchanged) and `incomplete` (a check-out with no check-in keeps `status` as `absent` or `on_leave`—or creates the record as `present`, flagged `incomplete`, not `absent`, when the check-in session was missed with `opened_at` empty; a record is incomplete only when exactly one of `check_in_at` and `check_out_at` is set).
 
 ### 5.2 Approve a session
 

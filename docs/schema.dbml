@@ -36,23 +36,23 @@ Enum event_method {
 }
 
 Table department {
-  id bigint [pk, increment]
+  id uuid [pk]
   name varchar [not null, unique]
 }
 
 Table employee {
-  id bigint [pk, increment]
+  id uuid [pk]
   name varchar [not null]
   last_name varchar [not null]
-  department_id bigint [not null, ref: > department.id]
+  department_id uuid [not null, ref: > department.id]
   consent_date date [note: 'Nullable until given; cleared when consent is withdrawn']
   deactivated_at timestamptz [note: 'Nullable while active; ends active assignment that day, keeps records, adds no new absences from that date']
 }
 
 Table user {
-  id bigint [pk, increment]
+  id uuid [pk]
   email varchar [not null, unique]
-  employee_id bigint [unique, ref: - employee.id, note: 'Nullable']
+  employee_id uuid [unique, ref: - employee.id, note: 'Nullable']
   password_hash varchar [not null]
   role user_role [not null]
   archived_at timestamptz [note: 'Nullable; users are archived, never deleted']
@@ -60,10 +60,10 @@ Table user {
 }
 
 Table shift {
-  id bigint [pk, increment]
+  id uuid [pk]
   name varchar [not null]
-  department_id bigint [not null, ref: > department.id]
-  manager_id bigint [not null, ref: > user.id, note: 'Regular manager']
+  department_id uuid [not null, ref: > department.id]
+  manager_id uuid [not null, ref: > user.id, note: 'Regular manager']
   start_time time [not null, note: 'Scheduled start in organization time zone']
   end_time time [not null, note: 'Scheduled end in organization time zone']
   working_days jsonb [not null, note: 'List of weekday numbers']
@@ -74,9 +74,9 @@ Table shift {
 }
 
 Table shift_assignment {
-  id bigint [pk, increment]
-  employee_id bigint [not null, ref: > employee.id]
-  shift_id bigint [not null, ref: > shift.id]
+  id uuid [pk]
+  employee_id uuid [not null, ref: > employee.id]
+  shift_id uuid [not null, ref: > shift.id]
   start_date date [not null]
   end_date date [note: 'Nullable while current; >= start_date']
 
@@ -84,25 +84,25 @@ Table shift_assignment {
 }
 
 Table manager_substitution {
-  id bigint [pk, increment]
-  shift_id bigint [not null, ref: > shift.id]
-  substitute_id bigint [not null, ref: > user.id, note: 'Must have role shift_manager (app/trigger check)']
+  id uuid [pk]
+  shift_id uuid [not null, ref: > shift.id]
+  substitute_id uuid [not null, ref: > user.id, note: 'Must have role shift_manager (app/trigger check)']
   start_date date [not null]
   end_date date [not null, note: '>= start_date']
-  created_by bigint [not null, ref: > user.id]
+  created_by uuid [not null, ref: > user.id]
 
   Note: 'No overlapping substitutions per shift (EXCLUDE using btree_gist or app lock).'
 }
 
 Table biometrics {
-  id bigint [pk, increment]
-  employee_id bigint [not null, unique, ref: - employee.id]
+  id uuid [pk]
+  employee_id uuid [not null, unique, ref: - employee.id]
   encrypted_data bytea [not null, note: 'Encrypted face embedding; deleted on departure or consent withdrawal']
 }
 
 Table leave {
-  id bigint [pk, increment]
-  employee_id bigint [not null, ref: > employee.id]
+  id uuid [pk]
+  employee_id uuid [not null, ref: > employee.id]
   start_date date [not null]
   end_date date [not null, note: '>= start_date']
   reason text [not null]
@@ -111,8 +111,8 @@ Table leave {
 }
 
 Table session {
-  id bigint [pk, increment]
-  shift_id bigint [not null, ref: > shift.id]
+  id uuid [pk]
+  shift_id uuid [not null, ref: > shift.id]
   date date [not null, note: 'Always the day the shift starts (in organization time zone), even if check-in opens the day before or check-out falls on a non-working day']
   type session_type [not null]
   opening_time timestamptz [not null, note: 'Planned opening time']
@@ -120,7 +120,7 @@ Table session {
   opened_at timestamptz [note: 'Nullable until actually opened; empty means missed']
   closed_at timestamptz [note: 'Nullable until actually closed']
   pending_review_at timestamptz [note: 'Nullable until entering pending_review; 48h timer starts here']
-  approved_by bigint [ref: > user.id, note: 'Nullable until approved']
+  approved_by uuid [ref: > user.id, note: 'Nullable until approved']
   approved_at timestamptz [note: 'Nullable until approved']
   status session_status [not null, default: 'scheduled']
 
@@ -132,10 +132,10 @@ Table session {
 }
 
 Table record {
-  id bigint [pk, increment]
-  shift_id bigint [not null, ref: > shift.id]
+  id uuid [pk]
+  shift_id uuid [not null, ref: > shift.id]
   date date [not null, note: 'Day the shift starts (in organization time zone)']
-  employee_id bigint [not null, ref: > employee.id]
+  employee_id uuid [not null, ref: > employee.id]
   status record_status [not null]
   check_in_at timestamptz [note: 'Nullable']
   check_out_at timestamptz [note: 'Nullable']
@@ -148,8 +148,8 @@ Table record {
 }
 
 Table device {
-  id bigint [pk, increment]
-  department_id bigint [not null, ref: > department.id]
+  id uuid [pk]
+  department_id uuid [not null, ref: > department.id]
   name varchar [not null]
   key_hash varchar [not null, unique]
   active boolean [not null, default: true]
@@ -157,13 +157,13 @@ Table device {
 }
 
 Table attendance_event {
-  id bigint [pk, increment]
-  session_id bigint [not null, ref: > session.id]
-  employee_id bigint [not null, ref: > employee.id]
+  id uuid [pk]
+  session_id uuid [not null, ref: > session.id]
+  employee_id uuid [not null, ref: > employee.id]
   type session_type [not null, note: 'Must match referenced session.type (composite FK/trigger or app check)']
   method event_method [not null]
-  device_id bigint [ref: > device.id, note: 'Required for face; must be null for manual']
-  created_by bigint [ref: > user.id, note: 'Required for manual; must be null for face']
+  device_id uuid [ref: > device.id, note: 'Required for face; must be null for manual']
+  created_by uuid [ref: > user.id, note: 'Required for manual; must be null for face']
   occurred_at timestamptz [not null]
   received_at timestamptz [not null]
   reason text [note: 'Required for manual; must be null for face']
@@ -172,13 +172,13 @@ Table attendance_event {
 }
 
 Table audit {
-  id bigint [pk, increment]
-  actor_id bigint [ref: > user.id, note: 'Nullable for system jobs']
+  id uuid [pk]
+  actor_id uuid [ref: > user.id, note: 'Nullable for system jobs']
   action varchar [not null]
   date date [not null]
   time time [not null]
   entity_type varchar [not null]
-  entity_id bigint [not null]
+  entity_id uuid [not null]
   old_value jsonb [note: 'Nullable']
   new_value jsonb [note: 'Nullable']
   reason text [note: 'Nullable']
@@ -187,7 +187,7 @@ Table audit {
 // Django Simple JWT token_blacklist tables (PostgreSQL refresh-token revocation)
 Table token_blacklist_outstandingtoken {
   id bigint [pk, increment]
-  user_id bigint [ref: > user.id, note: 'Nullable']
+  user_id uuid [ref: > user.id, note: 'Nullable']
   jti varchar [not null, unique]
   token text [not null]
   created_at timestamptz
