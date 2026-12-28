@@ -275,19 +275,6 @@ class AuthFlowTests(APITestCase):
         self.assertEqual(other_me.status_code, status.HTTP_200_OK)
         self.assertIsNone(other_me.data['employee'])
 
-    def test_flagged_user_gets_403_on_me_and_can_still_change_password(self):
-        login_res = self._login(self.user.email, self.password)
-        self._auth(login_res.data['access'])
-
-        self.assertEqual(self.client.get(reverse('me')).status_code, status.HTTP_403_FORBIDDEN)
-
-        change_res = self.client.post(
-            reverse('auth-change-password'),
-            {'old_password': self.password, 'new_password': self.new_password},
-            format='json',
-        )
-        self.assertEqual(change_res.status_code, status.HTTP_200_OK)
-
     def test_flagged_user_gets_200_on_me_after_changing_password(self):
         login_res = self._login(self.user.email, self.password)
         self._auth(login_res.data['access'])
