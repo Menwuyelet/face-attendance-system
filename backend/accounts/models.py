@@ -11,6 +11,15 @@ class Department(models.Model):
 
     class Meta:
         ordering = ['name']
+        constraints = [
+            models.UniqueConstraint(Lower('name'), name='department_name_ci_unique'),
+        ]
+
+    def save(self, *args, **kwargs):
+        """Strip leading and trailing whitespace from department names before saving."""
+        if self.name is not None:
+            self.name = self.name.strip()
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         return self.name

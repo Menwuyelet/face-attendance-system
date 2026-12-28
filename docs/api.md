@@ -10,6 +10,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 - Request and response bodies are JSON unless stated otherwise. Image uploads use `multipart/form-data`.
 - Users authenticate with `Authorization: Bearer <access token>`.
 - Devices authenticate with `Authorization: Device <key>`.
+- Paginated list endpoints (`/users/`, `/departments/`, `/employees/`) use page-number pagination (`?page=1&page_size=50`; default `50`, max `100`) and return `{ count, next, previous, results }`.
 
 ## 2. Roles and access
 
@@ -53,7 +54,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 | POST `/auth/logout/` | any user | Revoke the refresh token (`200` on success, `403` if token belongs to another user, `400` if invalid or already blacklisted) |
 | POST `/auth/change-password/` | any user | Required at first login. Clears `must_change_password`, revokes all previous access/refresh tokens (`CHECK_REVOKE_TOKEN` + blacklist), and returns a new token pair |
 | GET `/me/` | any user | Own profile (`id`, `email`, `role`, `must_change_password`, and `employee` with department when linked) |
-| GET, POST `/users/` | admin | List (`id`, `email`, `role`, `employee_id`, `archived_at`, `must_change_password`), or create (`email`, `role`, optional active `employee_id`) returning `one_time_password` once (audited, never stored) |
+| GET, POST `/users/` | admin | List (paginated; `id`, `email`, `role`, `employee_id`, `archived_at`, `must_change_password`), or create (`email`, `role`, optional active `employee_id`) returning `one_time_password` once (audited, never stored) |
 | POST `/users/{id}/archive/` | admin | Archive the account and revoke its tokens. No delete (email stays reserved; self-archive returns `403`, already archived returns `409`; audited) |
 | POST `/users/{id}/unarchive/` | admin | Restore an archived user account (active user returns `409`; audited) |
 | POST `/users/{id}/reset-password/` | admin | Issue a new `one_time_password` once, set `must_change_password`, and revoke all tokens (does not expire in version 1; archived user returns `409`; audited) |
@@ -62,12 +63,12 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET `/departments/` | admin, hr, mgr | List |
-| POST `/departments/`, PATCH `/departments/{id}/` | hr | Create or rename |
-| GET `/employees/` | admin, hr, mgr | List, with `department`, `shift`, `enrolled`, `active` (derived from `deactivated_at` being null) filters. Admin sees names and departments only |
-| POST `/employees/` | hr | Create |
-| GET, PATCH `/employees/{id}/` | hr | View or edit |
-| POST `/employees/{id}/deactivate/` | hr | Set `deactivated_at`, delete biometrics immediately, end active shift assignment that day, keep existing records, and add no new absences from that date |
+| GET `/departments/` | admin, hr, mgr | List (paginated) |
+| POST `/departments/`, PATCH `/departments/{id}/` | hr | Create or rename (case-insensitive unique name; audited) |
+| GET `/employees/` | admin, hr *(mgr denied pending shifts)* | List (paginated), with `department` (UUID) and `active` (`true`/`false`, derived from `deactivated_at` being null) filters (`shift` and `enrolled` pending those models). Admin sees `id`, `name`, `last_name`, `department_id`, and `department_name` only |
+| POST `/employees/` | hr | Create (`name`, `last_name`, `department_id`; audited) |
+| GET, PATCH `/employees/{id}/` | hr | View or edit (`name`, `last_name`, `department_id`; audited) |
+| POST `/employees/{id}/deactivate/` | hr | Set `deactivated_at` (already deactivated returns `409`; audited). Biometric deletion and ending active shift assignment pending those models |
 | PUT `/employees/{id}/biometrics/` | admin | Multipart image and consent. Enroll or replace |
 | DELETE `/employees/{id}/biometrics/` | admin | Withdraw consent, delete face data, and clear `consent_date` (audited) |
 | GET, POST `/employees/{id}/shift-assignments/` | hr | History, or assign from a date (same department only; starts the next day at the earliest) |

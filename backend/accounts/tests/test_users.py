@@ -122,9 +122,10 @@ class UserManagementAPITests(APITestCase):
         res = self.client.get(reverse('users-list-create'))
 
         self.assertEqual(res.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(res.data), 3)
+        self.assertEqual(res.data['count'], 3)
+        self.assertEqual(len(res.data['results']), 3)
         expected_keys = {'id', 'email', 'role', 'employee_id', 'archived_at', 'must_change_password'}
-        for item in res.data:
+        for item in res.data['results']:
             self.assertEqual(set(item.keys()), expected_keys)
 
     def test_create_user_returns_one_time_password_and_audits(self):
@@ -155,7 +156,7 @@ class UserManagementAPITests(APITestCase):
         cache.clear()
         self.assertEqual(self._login(created.email, one_time_password).status_code, status.HTTP_200_OK)
         list_res = self.client.get(reverse('users-list-create'))
-        for item in list_res.data:
+        for item in list_res.data['results']:
             self.assertNotIn('one_time_password', item)
             self.assertNotIn('password', item)
 

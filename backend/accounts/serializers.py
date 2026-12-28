@@ -7,7 +7,7 @@ from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer, TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from .models import Employee
+from .models import Department, Employee
 
 User = get_user_model()
 
@@ -129,3 +129,80 @@ class UserCreateSerializer(serializers.Serializer):
         if User.objects.filter(employee=employee).exists():
             raise serializers.ValidationError('This employee is already linked to a user.')
         return employee
+
+
+class DepartmentSerializer(serializers.ModelSerializer):
+    """Serialize and validate Department creation and renaming."""
+
+    class Meta:
+        model = Department
+        fields = ('id', 'name')
+
+    def validate_name(self, value: str) -> str:
+        """Strip whitespace and enforce case-insensitive department name uniqueness."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError('Department name cannot be blank.')
+        qs = Department.objects.filter(name__iexact=cleaned)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError('A department with this name already exists.')
+        return cleaned
+
+
+class EmployeeAdminSerializer(serializers.ModelSerializer):
+    """Restricted employee representation for system_admin (id, names, department only)."""
+
+    department_id = serializers.UUIDField(read_only=True)
+    department_name = serializers.CharField(source='department.name', read_only=True)
+
+    class Meta:
+        model = Employee
+        fields = ('id', 'name', 'last_name', 'department_id', 'department_name')
+
+
+class EmployeeSerializer(serializers.ModelSerializer):
+    """Full employee representation for HR."""
+
+    department_id = serializers.UUIDField(read_only=True)
+    department_name = serializers.CharField(source='department.name', read_only=True)
+
+    class Meta:
+        model = Employee
+        fields = (
+            'id',
+            'name',
+            'last_name',
+            'department_id',
+            'department_name',
+            'consent_date',
+            'deactivated_at',
+        )
+
+
+class EmployeeWriteSerializer(serializers.ModelSerializer):
+    """Validate payload for HR creating or updating an employee."""
+
+    department_id = serializers.PrimaryKeyRelatedField(
+        queryset=Department.objects.all(),
+        source='department',
+    )
+
+    class Meta:
+        model = Employee
+        fields = ('name', 'last_name', 'department_id')
+
+    def validate_name(self, value: str) -> str:
+        """Strip whitespace and reject blank first names."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError('Name cannot be blank.')
+        return cleaned
+
+    def validate_last_name(self, value: str) -> str:
+        """Strip whitespace and reject blank last names."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise serializers.ValidationError('Last name cannot be blank.')
+        return cleaned

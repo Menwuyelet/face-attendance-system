@@ -1,4 +1,5 @@
 import secrets
+import uuid
 
 from django.db import transaction
 from django.shortcuts import get_object_or_404
@@ -15,12 +16,17 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from audit.services import log_audit
+from core.pagination import StandardPageNumberPagination
 
-from .models import User
-from .permissions import IsSystemAdmin, PasswordChangeNotRequired
+from .models import Department, Employee, User
+from .permissions import IsHR, IsSystemAdmin, PasswordChangeNotRequired
 from .serializers import (
     ActiveUserTokenRefreshSerializer,
     ChangePasswordSerializer,
+    DepartmentSerializer,
+    EmployeeAdminSerializer,
+    EmployeeSerializer,
+    EmployeeWriteSerializer,
     LoginSerializer,
     LogoutSerializer,
     MeSerializer,
@@ -124,9 +130,11 @@ class UserListCreateView(APIView):
     permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsSystemAdmin]
 
     def get(self, request):
-        """List all user accounts without credentials."""
+        """List all user accounts without credentials (paginated)."""
         users = User.objects.all()
-        return Response(UserSerializer(users, many=True).data, status=status.HTTP_200_OK)
+        paginator = StandardPageNumberPagination()
+        page = paginator.paginate_queryset(users, request, view=self)
+        return paginator.get_paginated_response(UserSerializer(page, many=True).data)
 
     def post(self, request):
         """Create a user with a random one-time password and record an audit entry."""
@@ -256,3 +264,212 @@ class UserResetPasswordView(APIView):
         data = UserSerializer(user).data
         data['one_time_password'] = one_time_password
         return Response(data, status=status.HTTP_200_OK)
+
+
+class DepartmentListCreateView(APIView):
+    """List departments for all roles (paginated) or create one (HR only)."""
+
+    permission_classes = [IsAuthenticated, PasswordChangeNotRequired]
+
+    def get_permissions(self):
+        """Restrict department creation to HR while allowing all roles to list."""
+        permissions = [IsAuthenticated(), PasswordChangeNotRequired()]
+        if self.request.method == 'POST':
+            permissions.append(IsHR())
+        return permissions
+
+    def get(self, request):
+        """Return a paginated list of departments."""
+        departments = Department.objects.all()
+        paginator = StandardPageNumberPagination()
+        page = paginator.paginate_queryset(departments, request, view=self)
+        return paginator.get_paginated_response(DepartmentSerializer(page, many=True).data)
+
+    def post(self, request):
+        """Create a department and record an audit entry."""
+        serializer = DepartmentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        with transaction.atomic():
+            department = serializer.save()
+            log_audit(
+                actor=request.user,
+                action='department.created',
+                entity_type='department',
+                entity_id=department.id,
+                old_value=None,
+                new_value={'name': department.name},
+            )
+
+        return Response(DepartmentSerializer(department).data, status=status.HTTP_201_CREATED)
+
+
+class DepartmentDetailView(APIView):
+    """HR-only endpoint to rename an existing department."""
+
+    permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsHR]
+
+    def patch(self, request, pk):
+        """Rename a department and record an audit entry."""
+        department = get_object_or_404(Department, pk=pk)
+        previous_name = department.name
+        serializer = DepartmentSerializer(department, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+
+        with transaction.atomic():
+            department = serializer.save()
+            log_audit(
+                actor=request.user,
+                action='department.updated',
+                entity_type='department',
+                entity_id=department.id,
+                old_value={'name': previous_name},
+                new_value={'name': department.name},
+            )
+
+        return Response(DepartmentSerializer(department).data, status=status.HTTP_200_OK)
+
+
+class EmployeeListCreateView(APIView):
+    """List employees (admin/HR, paginated) or create one (HR only)."""
+
+    # TODO: Allow shift_manager on GET once shifts and assignments exist to scope results.
+    permission_classes = [IsAuthenticated, PasswordChangeNotRequired, (IsHR | IsSystemAdmin)]
+
+    def get_permissions(self):
+        """Restrict employee creation to HR while allowing admin and HR to list."""
+        permissions = [IsAuthenticated(), PasswordChangeNotRequired()]
+        if self.request.method == 'POST':
+            permissions.append(IsHR())
+        else:
+            permissions.append((IsHR | IsSystemAdmin)())
+        return permissions
+
+    def get(self, request):
+        """Return a paginated, filtered list of employees scoped by caller role."""
+        queryset = Employee.objects.select_related('department').all()
+
+        department_param = request.query_params.get('department')
+        if department_param is not None:
+            try:
+                department_uuid = uuid.UUID(department_param)
+            except ValueError as exc:
+                raise ValidationError({'department': 'Must be a valid UUID.'}) from exc
+            queryset = queryset.filter(department_id=department_uuid)
+
+        active_param = request.query_params.get('active')
+        if active_param is not None:
+            normalized = active_param.strip().lower()
+            if normalized == 'true':
+                queryset = queryset.filter(deactivated_at__isnull=True)
+            elif normalized == 'false':
+                queryset = queryset.filter(deactivated_at__isnull=False)
+            else:
+                raise ValidationError({'active': 'Must be "true" or "false".'})
+
+        # TODO: Support `shift` filter once shifts/assignments exist.
+        # TODO: Support `enrolled` filter once biometrics exist.
+
+        paginator = StandardPageNumberPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer_cls = (
+            EmployeeAdminSerializer
+            if request.user.role == User.Role.SYSTEM_ADMIN
+            else EmployeeSerializer
+        )
+        return paginator.get_paginated_response(serializer_cls(page, many=True).data)
+
+    def post(self, request):
+        """Create an employee and record an audit entry."""
+        serializer = EmployeeWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        with transaction.atomic():
+            employee = serializer.save()
+            log_audit(
+                actor=request.user,
+                action='employee.created',
+                entity_type='employee',
+                entity_id=employee.id,
+                old_value=None,
+                new_value={
+                    'name': employee.name,
+                    'last_name': employee.last_name,
+                    'department_id': str(employee.department_id),
+                },
+            )
+
+        employee = Employee.objects.select_related('department').get(pk=employee.pk)
+        return Response(EmployeeSerializer(employee).data, status=status.HTTP_201_CREATED)
+
+
+class EmployeeDetailView(APIView):
+    """HR-only endpoint to view or edit an employee."""
+
+    permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsHR]
+
+    def get(self, request, pk):
+        """Return full employee details for HR."""
+        employee = get_object_or_404(Employee.objects.select_related('department'), pk=pk)
+        return Response(EmployeeSerializer(employee).data, status=status.HTTP_200_OK)
+
+    def patch(self, request, pk):
+        """Update employee name, last name, or department and audit the change."""
+        employee = get_object_or_404(Employee.objects.select_related('department'), pk=pk)
+        old_value = {
+            'name': employee.name,
+            'last_name': employee.last_name,
+            'department_id': str(employee.department_id),
+        }
+        serializer = EmployeeWriteSerializer(employee, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+
+        with transaction.atomic():
+            employee = serializer.save()
+            new_value = {
+                'name': employee.name,
+                'last_name': employee.last_name,
+                'department_id': str(employee.department_id),
+            }
+            log_audit(
+                actor=request.user,
+                action='employee.updated',
+                entity_type='employee',
+                entity_id=employee.id,
+                old_value=old_value,
+                new_value=new_value,
+            )
+
+        employee = Employee.objects.select_related('department').get(pk=employee.pk)
+        return Response(EmployeeSerializer(employee).data, status=status.HTTP_200_OK)
+
+
+class EmployeeDeactivateView(APIView):
+    """HR-only endpoint to deactivate an employee."""
+
+    permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsHR]
+
+    def post(self, request, pk):
+        """Set deactivated_at on an active employee and record an audit entry."""
+        employee = get_object_or_404(Employee.objects.select_related('department'), pk=pk)
+        if employee.deactivated_at is not None:
+            return Response(
+                {'detail': 'Employee is already deactivated.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        with transaction.atomic():
+            employee.deactivated_at = timezone.now()
+            employee.save(update_fields=['deactivated_at'])
+            # TODO: Delete biometrics immediately once the biometrics model exists.
+            # TODO: End the employee's active shift assignment on deactivation date once shift_assignment exists.
+            log_audit(
+                actor=request.user,
+                action='employee.deactivated',
+                entity_type='employee',
+                entity_id=employee.id,
+                old_value={'deactivated_at': None},
+                new_value={'deactivated_at': employee.deactivated_at.isoformat()},
+            )
+
+        return Response(EmployeeSerializer(employee).data, status=status.HTTP_200_OK)

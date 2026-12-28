@@ -37,7 +37,7 @@ Enum event_method {
 
 Table department {
   id uuid [pk]
-  name varchar [not null, unique]
+  name varchar [not null, unique, note: 'Case-insensitive unique (department_name_ci_unique)']
 }
 
 Table employee {
