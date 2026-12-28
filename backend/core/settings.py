@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
 import os
+from datetime import timedelta
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -57,6 +58,19 @@ def _get_list(name: str, default: str = '') -> list[str]:
     return [item.strip() for item in raw.split(',') if item.strip()]
 
 
+def _get_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ImproperlyConfigured(f'Environment variable {name} must be an integer.') from exc
+    if value <= 0:
+        raise ImproperlyConfigured(f'Environment variable {name} must be positive.')
+    return value
+
+
 _load_dotenv(BASE_DIR.parent / '.env')
 
 
@@ -79,6 +93,9 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'rest_framework',
+    'rest_framework_simplejwt',
+    'rest_framework_simplejwt.token_blacklist',
     'accounts',
 ]
 
@@ -128,6 +145,33 @@ DATABASES = {
 
 
 AUTH_USER_MODEL = 'accounts.User'
+
+CACHES = {
+    'default': {
+        'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+        'LOCATION': _get_env('REDIS_URL', 'redis://localhost:6379/0'),
+    }
+}
+
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': (
+        'rest_framework_simplejwt.authentication.JWTAuthentication',
+    ),
+    'DEFAULT_PERMISSION_CLASSES': (
+        'rest_framework.permissions.IsAuthenticated',
+        # TODO: Add permission class blocking users with must_change_password=True on non-auth endpoints.
+    ),
+    'DEFAULT_THROTTLE_RATES': {
+        'login': _get_env('LOGIN_RATE_LIMIT', '5/minute'),
+    },
+}
+
+SIMPLE_JWT = {
+    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=_get_int('JWT_ACCESS_TOKEN_LIFETIME_MINUTES', 15)),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=_get_int('JWT_REFRESH_TOKEN_LIFETIME_DAYS', 7)),
+    'ROTATE_REFRESH_TOKENS': True,
+    'BLACKLIST_AFTER_ROTATION': True,
+}
 
 # Password validation
 # https://docs.djangoproject.com/en/6.1/ref/settings/#auth-password-validators

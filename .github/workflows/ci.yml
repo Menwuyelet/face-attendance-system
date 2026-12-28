@@ -24,6 +24,15 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
 
     env:
       DJANGO_SECRET_KEY: ci-only-secret-key-not-for-production
@@ -35,6 +44,10 @@ jobs:
       POSTGRES_PASSWORD: ci-test-password
       POSTGRES_HOST: localhost
       POSTGRES_PORT: "5432"
+      REDIS_URL: redis://localhost:6379/0
+      JWT_ACCESS_TOKEN_LIFETIME_MINUTES: "15"
+      JWT_REFRESH_TOKEN_LIFETIME_DAYS: "7"
+      LOGIN_RATE_LIMIT: 5/minute
 
     defaults:
       run:
