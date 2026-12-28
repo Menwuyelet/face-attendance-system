@@ -36,7 +36,7 @@ class RefreshView(TokenRefreshView):
 
 
 class LogoutView(APIView):
-    # TODO: Confirm whether users with must_change_password=True may call logout once that permission class is added.
+    # Explicitly allowed even when must_change_password=True so users can sign out.
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -60,7 +60,7 @@ class LogoutView(APIView):
 
 
 class ChangePasswordView(APIView):
-    # TODO: Keep this endpoint accessible when adding the permission class that blocks must_change_password=True users.
+    # Explicitly allowed when must_change_password=True so users can clear the flag.
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -94,9 +94,6 @@ class ChangePasswordView(APIView):
 
 
 class MeView(APIView):
-    # TODO: Apply the must_change_password permission class here (via REST_FRAMEWORK default or explicitly) once written.
-    permission_classes = [IsAuthenticated]
-
     def get(self, request):
         user = User.objects.select_related('employee__department').get(pk=request.user.pk)
         return Response(MeSerializer(user).data, status=status.HTTP_200_OK)

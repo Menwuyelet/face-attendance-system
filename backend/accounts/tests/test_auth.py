@@ -243,6 +243,11 @@ class AuthFlowTests(APITestCase):
     def test_me_returns_profile_with_and_without_employee(self):
         self.assertEqual(self.client.get(reverse('me')).status_code, status.HTTP_401_UNAUTHORIZED)
 
+        self.user.must_change_password = False
+        self.user.save(update_fields=['must_change_password'])
+        self.other_user.must_change_password = False
+        self.other_user.save(update_fields=['must_change_password'])
+
         login_res = self._login(self.user.email, self.password)
         self._auth(login_res.data['access'])
         me_res = self.client.get(reverse('me'))
@@ -253,7 +258,7 @@ class AuthFlowTests(APITestCase):
                 'id': str(self.user.id),
                 'email': self.user.email,
                 'role': User.Role.SHIFT_MANAGER,
-                'must_change_password': True,
+                'must_change_password': False,
                 'employee': {
                     'id': str(self.employee.id),
                     'name': 'Abebe',
@@ -269,6 +274,37 @@ class AuthFlowTests(APITestCase):
         other_me = self.client.get(reverse('me'))
         self.assertEqual(other_me.status_code, status.HTTP_200_OK)
         self.assertIsNone(other_me.data['employee'])
+
+    def test_flagged_user_gets_403_on_me_and_can_still_change_password(self):
+        login_res = self._login(self.user.email, self.password)
+        self._auth(login_res.data['access'])
+
+        self.assertEqual(self.client.get(reverse('me')).status_code, status.HTTP_403_FORBIDDEN)
+
+        change_res = self.client.post(
+            reverse('auth-change-password'),
+            {'old_password': self.password, 'new_password': self.new_password},
+            format='json',
+        )
+        self.assertEqual(change_res.status_code, status.HTTP_200_OK)
+
+    def test_flagged_user_gets_200_on_me_after_changing_password(self):
+        login_res = self._login(self.user.email, self.password)
+        self._auth(login_res.data['access'])
+
+        self.assertEqual(self.client.get(reverse('me')).status_code, status.HTTP_403_FORBIDDEN)
+
+        change_res = self.client.post(
+            reverse('auth-change-password'),
+            {'old_password': self.password, 'new_password': self.new_password},
+            format='json',
+        )
+        self.assertEqual(change_res.status_code, status.HTTP_200_OK)
+
+        self._auth(change_res.data['access'])
+        me_res = self.client.get(reverse('me'))
+        self.assertEqual(me_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(me_res.data['must_change_password'])
 
     def test_login_rate_limit_returns_429(self):
         # Default LOGIN_RATE_LIMIT is 5/minute; 6th request should be throttled.

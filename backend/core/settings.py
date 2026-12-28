@@ -159,7 +159,7 @@ REST_FRAMEWORK = {
     ),
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
-        # TODO: Add permission class blocking users with must_change_password=True on non-auth endpoints.
+        'accounts.permissions.PasswordChangeNotRequired',
     ),
     'DEFAULT_THROTTLE_RATES': {
         'login': _get_env('LOGIN_RATE_LIMIT', '5/minute'),

@@ -27,7 +27,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 - A mgr can add manual entries until a session is `approved` or `finalized_unreviewed`. After that, only hr can.
 - Only the session's manager can approve it. When the manager is unavailable, hr assigns a substitute or corrects records.
 - Users are archived, never deleted. An archived user cannot sign in, and their email stays reserved. An admin can unarchive a user.
-- A user who must change their password can do nothing else until they have. One-time passwords do not expire in version 1.
+- A user who must change their password gets `403` on other endpoints (including `/me/`) until they have; `/auth/change-password/` and `/auth/logout/` remain allowed. One-time passwords do not expire in version 1.
 
 ## 3. Errors
 
