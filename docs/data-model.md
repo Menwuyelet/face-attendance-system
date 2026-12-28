@@ -1,6 +1,6 @@
 # Attendance tracking system: data model
 
-- Version 1.0 · 27 December 2026
+- Version 1.0 · 28 December 2026
 - By: Menu Temesgen
 
 Related documents: [PRD](prd.md) · [Architecture](architecture.md) · [API](api.md) · [Decisions](decisions.md) · [Schema (DBML)](schema.dbml)
@@ -220,10 +220,10 @@ Refresh-token revocation uses Django Simple JWT's `token_blacklist` tables in Po
 ## Rules
 
 - Events are never edited or deleted. Records may be corrected, with an audit entry.
-- Users are archived, never deleted. An archived user cannot sign in and their refresh tokens are blacklisted. Admin can unarchive a user; the email stays reserved while archived. One-time passwords do not expire in version 1.
+- Users are archived, never deleted. An archived user cannot sign in and their refresh tokens are blacklisted. Admin can unarchive a user unless their linked employee is deactivated (`409`); the email stays reserved while archived. One-time passwords do not expire in version 1.
 - A record is created on the first check-in. When the check-in session closes, a job adds missing records (`absent` or `on_leave`) for that shift and date and never overwrites existing ones.
 - If a session never opened (e.g. worker outage), it moves to `pending_review` with no automatic absences and is shown as missed (`opened_at` is empty).
-- When an employee is deactivated (`deactivated_at` set), biometrics are deleted immediately, their active shift assignment ends that day, existing records are kept, and no new absences are added from that date.
+- When an employee is deactivated (`deactivated_at` set), biometrics are deleted immediately, their active shift assignment ends that day, existing records are kept, and no new absences are added from that date. If the employee has an active linked user account, that account is archived and its tokens revoked in the same transaction, with its own `user.archived` audit entry (skipped if already archived).
 - Lateness is always measured from `shift.start_time`; arriving exactly at `start_time + grace_period` is `present`.
 - A manual check-in added after absence marking updates the record: sets `check_in_at` and changes `absent` to `present` or `late`, using `occurred_at`, with an audit entry. The absence job still never overwrites existing records.
 - Manual entry `occurred_at` cannot be in the future, must be within 24 hours after check-in opens, and a check-out must be after check-in.

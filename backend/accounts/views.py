@@ -207,11 +207,16 @@ class UserUnarchiveView(APIView):
     permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsSystemAdmin]
 
     def post(self, request, pk):
-        """Clear archived_at on an archived user and audit the change."""
-        user = get_object_or_404(User, pk=pk)
+        """Clear archived_at on an archived user unless their employee is deactivated."""
+        user = get_object_or_404(User.objects.select_related('employee'), pk=pk)
         if user.archived_at is None:
             return Response(
                 {'detail': 'User is not archived.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if user.employee_id is not None and user.employee.deactivated_at is not None:
+            return Response(
+                {'detail': 'Cannot unarchive a user whose employee is deactivated.'},
                 status=status.HTTP_409_CONFLICT,
             )
 
@@ -450,7 +455,7 @@ class EmployeeDeactivateView(APIView):
     permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsHR]
 
     def post(self, request, pk):
-        """Set deactivated_at on an active employee and record an audit entry."""
+        """Set deactivated_at, archive any active linked user, and audit both changes."""
         employee = get_object_or_404(Employee.objects.select_related('department'), pk=pk)
         if employee.deactivated_at is not None:
             return Response(
@@ -458,8 +463,9 @@ class EmployeeDeactivateView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        now = timezone.now()
         with transaction.atomic():
-            employee.deactivated_at = timezone.now()
+            employee.deactivated_at = now
             employee.save(update_fields=['deactivated_at'])
             # TODO: Delete biometrics immediately once the biometrics model exists.
             # TODO: End the employee's active shift assignment on deactivation date once shift_assignment exists.
@@ -471,5 +477,20 @@ class EmployeeDeactivateView(APIView):
                 old_value={'deactivated_at': None},
                 new_value={'deactivated_at': employee.deactivated_at.isoformat()},
             )
+
+            linked_user = User.objects.filter(employee=employee).first()
+            if linked_user is not None and linked_user.archived_at is None:
+                linked_user.archived_at = now
+                linked_user.save(update_fields=['archived_at'])
+                _revoke_all_refresh_tokens(linked_user)
+                log_audit(
+                    actor=request.user,
+                    action='user.archived',
+                    entity_type='user',
+                    entity_id=linked_user.id,
+                    old_value={'archived_at': None},
+                    new_value={'archived_at': linked_user.archived_at.isoformat()},
+                    reason='Employee deactivated',
+                )
 
         return Response(EmployeeSerializer(employee).data, status=status.HTTP_200_OK)

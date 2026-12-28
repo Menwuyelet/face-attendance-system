@@ -265,6 +265,20 @@ class UserManagementAPITests(APITestCase):
         self.assertEqual(entry.actor, self.admin_user)
         self._assert_no_secrets_in_audit(entry)
 
+    def test_unarchive_user_with_deactivated_employee_returns_409(self):
+        """Reject unarchiving a user whose linked employee is deactivated."""
+        self.manager_user.employee = self.deactivated_employee
+        self.manager_user.archived_at = timezone.now()
+        self.manager_user.save(update_fields=['employee', 'archived_at'])
+        self._auth_as(self.admin_user)
+
+        res = self.client.post(reverse('users-unarchive', kwargs={'pk': self.manager_user.pk}))
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+
+        self.manager_user.refresh_from_db()
+        self.assertIsNotNone(self.manager_user.archived_at)
+        self.assertFalse(Audit.objects.filter(action='user.unarchived', entity_id=self.manager_user.id).exists())
+
     def test_reset_password_revokes_tokens_sets_flag_and_audits(self):
         """Reset password to a one-time value, revoke old tokens, set flag, and reject archived users."""
         target_tokens = self._auth_as(self.hr_user)

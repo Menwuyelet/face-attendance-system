@@ -1,6 +1,6 @@
 # Attendance tracking system: API design
 
-Version 1.0 · 27 December 2026
+Version 1.0 · 28 December 2026
 
 Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture](architecture.md) · [Decisions](decisions.md) · [Schema (DBML)](schema.dbml)
 
@@ -56,7 +56,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 | GET `/me/` | any user | Own profile (`id`, `email`, `role`, `must_change_password`, and `employee` with department when linked) |
 | GET, POST `/users/` | admin | List (paginated; `id`, `email`, `role`, `employee_id`, `archived_at`, `must_change_password`), or create (`email`, `role`, optional active `employee_id`) returning `one_time_password` once (audited, never stored) |
 | POST `/users/{id}/archive/` | admin | Archive the account and revoke its tokens. No delete (email stays reserved; self-archive returns `403`, already archived returns `409`; audited) |
-| POST `/users/{id}/unarchive/` | admin | Restore an archived user account (active user returns `409`; audited) |
+| POST `/users/{id}/unarchive/` | admin | Restore an archived user account (active user or user with a deactivated employee returns `409`; audited) |
 | POST `/users/{id}/reset-password/` | admin | Issue a new `one_time_password` once, set `must_change_password`, and revoke all tokens (does not expire in version 1; archived user returns `409`; audited) |
 
 ### 4.2 Departments and employees
@@ -68,7 +68,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 | GET `/employees/` | admin, hr *(mgr denied pending shifts)* | List (paginated), with `department` (UUID) and `active` (`true`/`false`, derived from `deactivated_at` being null) filters (`shift` and `enrolled` pending those models). Admin sees `id`, `name`, `last_name`, `department_id`, and `department_name` only |
 | POST `/employees/` | hr | Create (`name`, `last_name`, `department_id`; audited) |
 | GET, PATCH `/employees/{id}/` | hr | View or edit (`name`, `last_name`, `department_id`; audited) |
-| POST `/employees/{id}/deactivate/` | hr | Set `deactivated_at` (already deactivated returns `409`; audited). Biometric deletion and ending active shift assignment pending those models |
+| POST `/employees/{id}/deactivate/` | hr | Set `deactivated_at` and, in the same transaction, archive any active linked user account, revoke its tokens, and record a separate `user.archived` audit entry (already deactivated returns `409`; audited). Biometric deletion and ending active shift assignment pending those models |
 | PUT `/employees/{id}/biometrics/` | admin | Multipart image and consent. Enroll or replace |
 | DELETE `/employees/{id}/biometrics/` | admin | Withdraw consent, delete face data, and clear `consent_date` (audited) |
 | GET, POST `/employees/{id}/shift-assignments/` | hr | History, or assign from a date (same department only; starts the next day at the earliest) |

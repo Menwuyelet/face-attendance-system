@@ -10,6 +10,7 @@ from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
 
 from accounts.models import Department, Employee
 from audit.models import Audit
@@ -268,6 +269,62 @@ class DepartmentAndEmployeeAPITests(APITestCase):
             self.client.post(reverse('employees-deactivate', kwargs={'pk': uuid.uuid4()})).status_code,
             status.HTTP_404_NOT_FOUND,
         )
+
+    def test_deactivate_employee_archives_linked_user_and_revokes_tokens(self):
+        """Deactivating an employee archives their active user, revokes tokens, and audits both."""
+        self.manager_user.employee = self.active_emp
+        self.manager_user.save(update_fields=['employee'])
+
+        cache.clear()
+        login_res = self.client.post(
+            reverse('auth-login'),
+            {'email': self.manager_user.email, 'password': self.password},
+            format='json',
+        )
+        self.assertEqual(login_res.status_code, status.HTTP_200_OK)
+        mgr_access = login_res.data['access']
+        mgr_refresh = login_res.data['refresh']
+
+        self._auth_as(self.hr_user)
+        res = self.client.post(reverse('employees-deactivate', kwargs={'pk': self.active_emp.pk}))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        self.manager_user.refresh_from_db()
+        self.active_emp.refresh_from_db()
+        self.assertIsNotNone(self.active_emp.deactivated_at)
+        self.assertEqual(self.manager_user.archived_at, self.active_emp.deactivated_at)
+        self.assertEqual(BlacklistedToken.objects.filter(token__user=self.manager_user).count(), 1)
+
+        # Existing access and refresh tokens stop working
+        self.client.credentials(HTTP_AUTHORIZATION=f'Bearer {mgr_access}')
+        self.assertEqual(self.client.get(reverse('me')).status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(
+            self.client.post(reverse('auth-refresh'), {'refresh': mgr_refresh}, format='json').status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        # Separate audit entries for both employee deactivation and user archival
+        emp_audit = Audit.objects.get(action='employee.deactivated', entity_id=self.active_emp.id)
+        self.assertEqual(emp_audit.actor, self.hr_user)
+        user_audit = Audit.objects.get(action='user.archived', entity_id=self.manager_user.id)
+        self.assertEqual(user_audit.actor, self.hr_user)
+        self.assertEqual(user_audit.entity_type, 'user')
+
+    def test_deactivate_employee_skips_already_archived_linked_user(self):
+        """Leave an already-archived linked user untouched with no duplicate user.archived audit."""
+        original_archived_at = timezone.now() - timezone.timedelta(days=2)
+        self.manager_user.employee = self.active_emp
+        self.manager_user.archived_at = original_archived_at
+        self.manager_user.save(update_fields=['employee', 'archived_at'])
+
+        self._auth_as(self.hr_user)
+        res = self.client.post(reverse('employees-deactivate', kwargs={'pk': self.active_emp.pk}))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        self.manager_user.refresh_from_db()
+        self.assertEqual(self.manager_user.archived_at, original_archived_at)
+        self.assertTrue(Audit.objects.filter(action='employee.deactivated', entity_id=self.active_emp.id).exists())
+        self.assertFalse(Audit.objects.filter(action='user.archived', entity_id=self.manager_user.id).exists())
 
     def test_pagination_defaults_and_caps_on_list_endpoints(self):
         """Apply default page_size=50, custom page_size, page=2, and max cap=100 across lists."""

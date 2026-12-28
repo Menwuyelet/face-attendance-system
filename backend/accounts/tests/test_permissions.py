@@ -1,5 +1,7 @@
 """Guard tests ensuring API endpoints enforce the password-change requirement."""
 
+from types import SimpleNamespace
+
 from django.contrib.auth.models import AnonymousUser
 from django.test import SimpleTestCase, TestCase
 from django.urls import URLPattern, get_resolver
@@ -23,15 +25,25 @@ def api_routes(patterns, prefix=''):
 
 
 class PasswordBlockCoverageTest(SimpleTestCase):
-    """Verify non-exempt API views include PasswordChangeNotRequired."""
+    """Verify non-exempt API view methods enforce PasswordChangeNotRequired."""
 
     def test_every_api_view_enforces_password_change(self):
-        """Assert each protected API route includes PasswordChangeNotRequired."""
+        """Assert get_permissions() returns PasswordChangeNotRequired for each protected method."""
         for p in api_routes(get_resolver().url_patterns):
             if p.name in OPEN_ROUTES:
                 continue
-            with self.subTest(route=p.name):
-                self.assertIn(PasswordChangeNotRequired, p.callback.view_class.permission_classes)
+            view_class = p.callback.view_class
+            for method in view_class.http_method_names:
+                if method == 'options' or not hasattr(view_class, method):
+                    continue
+                with self.subTest(route=p.name, method=method.upper()):
+                    view = view_class()
+                    view.request = SimpleNamespace(method=method.upper())
+                    perms = view.get_permissions()
+                    self.assertTrue(
+                        any(isinstance(perm, PasswordChangeNotRequired) for perm in perms),
+                        f'{p.name} ({method.upper()}) is missing PasswordChangeNotRequired',
+                    )
 
 
 class RolePermissionsTest(TestCase):
