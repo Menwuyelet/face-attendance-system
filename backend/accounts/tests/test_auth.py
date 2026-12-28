@@ -156,10 +156,12 @@ class AuthFlowTests(APITestCase):
     def test_change_password_clears_flag_blacklists_previous_tokens_and_issues_new_pair(self):
         first_login = self._login(self.user.email, self.password)
         second_login = self._login(self.user.email, self.password)
+        old_access_1 = first_login.data['access']
+        old_access_2 = second_login.data['access']
         old_refresh_1 = first_login.data['refresh']
         old_refresh_2 = second_login.data['refresh']
 
-        self._auth(second_login.data['access'])
+        self._auth(old_access_2)
         res = self.client.post(
             reverse('auth-change-password'),
             {'old_password': self.password, 'new_password': self.new_password},
@@ -171,6 +173,12 @@ class AuthFlowTests(APITestCase):
 
         self.user.refresh_from_db()
         self.assertFalse(self.user.must_change_password)
+
+        # Previous access tokens are revoked via CHECK_REVOKE_TOKEN
+        self._auth(old_access_1)
+        self.assertEqual(self.client.get(reverse('me')).status_code, status.HTTP_401_UNAUTHORIZED)
+        self._auth(old_access_2)
+        self.assertEqual(self.client.get(reverse('me')).status_code, status.HTTP_401_UNAUTHORIZED)
 
         # Previous refresh tokens are blacklisted
         self.assertEqual(
@@ -184,7 +192,9 @@ class AuthFlowTests(APITestCase):
         self.assertEqual(BlacklistedToken.objects.filter(token__user=self.user).count(), 2)
         self.assertEqual(OutstandingToken.objects.filter(user=self.user).count(), 3)
 
-        # New refresh token works
+        # New access and refresh tokens work
+        self._auth(res.data['access'])
+        self.assertEqual(self.client.get(reverse('me')).status_code, status.HTTP_200_OK)
         self.assertEqual(
             self.client.post(reverse('auth-refresh'), {'refresh': res.data['refresh']}, format='json').status_code,
             status.HTTP_200_OK,
@@ -267,4 +277,23 @@ class AuthFlowTests(APITestCase):
             self.assertEqual(res.status_code, status.HTTP_401_UNAUTHORIZED)
 
         throttled_res = self._login(self.user.email, 'wrong-password')
+        self.assertEqual(throttled_res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_login_rate_limit_ignores_spoofed_forwarded_for(self):
+        # With NUM_PROXIES=0, rotating X-Forwarded-For must not reset throttle identity.
+        for i in range(5):
+            res = self.client.post(
+                reverse('auth-login'),
+                {'email': self.user.email, 'password': 'wrong-password'},
+                format='json',
+                HTTP_X_FORWARDED_FOR=f'203.0.113.{i + 1}',
+            )
+            self.assertEqual(res.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        throttled_res = self.client.post(
+            reverse('auth-login'),
+            {'email': self.user.email, 'password': 'wrong-password'},
+            format='json',
+            HTTP_X_FORWARDED_FOR='203.0.113.99',
+        )
         self.assertEqual(throttled_res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)

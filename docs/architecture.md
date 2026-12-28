@@ -48,7 +48,7 @@ flowchart LR
 | Django API | Authentication, permissions, attendance rules, matching |
 | Recognition library | Embedding extraction and comparison. A pinned dependency, not a service |
 | PostgreSQL | System of record |
-| Redis | Job queue |
+| Redis | Job queue and rate limiting |
 | Celery Beat | Trigger scheduled jobs |
 | Celery worker | Run background jobs |
 

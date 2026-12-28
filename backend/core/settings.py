@@ -58,7 +58,7 @@ def _get_list(name: str, default: str = '') -> list[str]:
     return [item.strip() for item in raw.split(',') if item.strip()]
 
 
-def _get_int(name: str, default: int) -> int:
+def _get_int(name: str, default: int, *, min_value: int = 1) -> int:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
@@ -66,8 +66,8 @@ def _get_int(name: str, default: int) -> int:
         value = int(raw.strip())
     except ValueError as exc:
         raise ImproperlyConfigured(f'Environment variable {name} must be an integer.') from exc
-    if value <= 0:
-        raise ImproperlyConfigured(f'Environment variable {name} must be positive.')
+    if value < min_value:
+        raise ImproperlyConfigured(f'Environment variable {name} must be >= {min_value}.')
     return value
 
 
@@ -164,6 +164,7 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'login': _get_env('LOGIN_RATE_LIMIT', '5/minute'),
     },
+    'NUM_PROXIES': _get_int('NUM_PROXIES', 0, min_value=0),
 }
 
 SIMPLE_JWT = {
@@ -171,6 +172,7 @@ SIMPLE_JWT = {
     'REFRESH_TOKEN_LIFETIME': timedelta(days=_get_int('JWT_REFRESH_TOKEN_LIFETIME_DAYS', 7)),
     'ROTATE_REFRESH_TOKENS': True,
     'BLACKLIST_AFTER_ROTATION': True,
+    'CHECK_REVOKE_TOKEN': True,
 }
 
 # Password validation

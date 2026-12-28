@@ -6,7 +6,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 
 ## 1. Conventions
 
-- Base path: `/api/v1`
+- Base path: `/api/v1` (all endpoints use trailing slashes, matching Django convention)
 - Request and response bodies are JSON unless stated otherwise. Image uploads use `multipart/form-data`.
 - Users authenticate with `Authorization: Bearer <access token>`.
 - Devices authenticate with `Authorization: Device <key>`.
@@ -48,77 +48,77 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| POST `/auth/login` | public | Email and password, returns access and refresh tokens. Rate limited |
-| POST `/auth/refresh` | refresh token | New access token |
-| POST `/auth/logout` | any user | Revoke the refresh token |
-| POST `/auth/change-password` | any user | Required at first login |
-| GET `/me` | any user | Own profile and role |
-| GET, POST `/users` | admin | List, or create with a one-time password |
-| POST `/users/{id}/archive` | admin | Archive the account and revoke its tokens. No delete (email stays reserved) |
-| POST `/users/{id}/unarchive` | admin | Restore an archived user account |
-| POST `/users/{id}/reset-password` | admin | Issue a new one-time password (does not expire in version 1) |
+| POST `/auth/login/` | public | Email and password; returns `access`, `refresh`, and `user` (`id`, `email`, `role`, `must_change_password`, plus `employee_id` when linked). Rate limited via Redis (`LOGIN_RATE_LIMIT`, `NUM_PROXIES`) |
+| POST `/auth/refresh/` | refresh token | Rotates refresh token (old one blacklisted) and returns new `access` and `refresh` tokens. Lifetimes set via env (`JWT_ACCESS_TOKEN_LIFETIME_MINUTES`, `JWT_REFRESH_TOKEN_LIFETIME_DAYS`) |
+| POST `/auth/logout/` | any user | Revoke the refresh token (`200` on success, `403` if token belongs to another user, `400` if invalid or already blacklisted) |
+| POST `/auth/change-password/` | any user | Required at first login. Clears `must_change_password`, revokes all previous access/refresh tokens (`CHECK_REVOKE_TOKEN` + blacklist), and returns a new token pair |
+| GET `/me/` | any user | Own profile (`id`, `email`, `role`, `must_change_password`, and `employee` with department when linked) |
+| GET, POST `/users/` | admin | List, or create with a one-time password |
+| POST `/users/{id}/archive/` | admin | Archive the account and revoke its tokens. No delete (email stays reserved) |
+| POST `/users/{id}/unarchive/` | admin | Restore an archived user account |
+| POST `/users/{id}/reset-password/` | admin | Issue a new one-time password (does not expire in version 1) |
 
 ### 4.2 Departments and employees
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET `/departments` | admin, hr, mgr | List |
-| POST `/departments`, PATCH `/departments/{id}` | hr | Create or rename |
-| GET `/employees` | admin, hr, mgr | List, with `department`, `shift`, `enrolled`, `active` (derived from `deactivated_at` being null) filters. Admin sees names and departments only |
-| POST `/employees` | hr | Create |
-| GET, PATCH `/employees/{id}` | hr | View or edit |
-| POST `/employees/{id}/deactivate` | hr | Set `deactivated_at`, delete biometrics immediately, end active shift assignment that day, keep existing records, and add no new absences from that date |
-| PUT `/employees/{id}/biometrics` | admin | Multipart image and consent. Enroll or replace |
-| DELETE `/employees/{id}/biometrics` | admin | Withdraw consent, delete face data, and clear `consent_date` (audited) |
-| GET, POST `/employees/{id}/shift-assignments` | hr | History, or assign from a date (same department only; starts the next day at the earliest) |
-| PATCH `/shift-assignments/{id}` | hr | End or correct an assignment |
+| GET `/departments/` | admin, hr, mgr | List |
+| POST `/departments/`, PATCH `/departments/{id}/` | hr | Create or rename |
+| GET `/employees/` | admin, hr, mgr | List, with `department`, `shift`, `enrolled`, `active` (derived from `deactivated_at` being null) filters. Admin sees names and departments only |
+| POST `/employees/` | hr | Create |
+| GET, PATCH `/employees/{id}/` | hr | View or edit |
+| POST `/employees/{id}/deactivate/` | hr | Set `deactivated_at`, delete biometrics immediately, end active shift assignment that day, keep existing records, and add no new absences from that date |
+| PUT `/employees/{id}/biometrics/` | admin | Multipart image and consent. Enroll or replace |
+| DELETE `/employees/{id}/biometrics/` | admin | Withdraw consent, delete face data, and clear `consent_date` (audited) |
+| GET, POST `/employees/{id}/shift-assignments/` | hr | History, or assign from a date (same department only; starts the next day at the earliest) |
+| PATCH `/shift-assignments/{id}/` | hr | End or correct an assignment |
 
 ### 4.3 Shifts and substitutions
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET `/shifts` | hr, mgr | List |
-| POST `/shifts`, PATCH `/shifts/{id}` | hr | Create or edit, including the manager |
-| PATCH `/shifts/{id}/session-settings` | hr, mgr | Opening offsets, duration, and `grace_period` (`grace_period < session_duration - check_in_opens_before`; rejects settings that would overlap `in` and `out` sessions) |
-| GET, POST `/shifts/{id}/substitutions` | hr | Temporary manager cover |
-| PATCH, DELETE `/substitutions/{id}` | hr | Change, or cancel one not yet started |
+| GET `/shifts/` | hr, mgr | List |
+| POST `/shifts/`, PATCH `/shifts/{id}/` | hr | Create or edit, including the manager |
+| PATCH `/shifts/{id}/session-settings/` | hr, mgr | Opening offsets, duration, and `grace_period` (`grace_period < session_duration - check_in_opens_before`; rejects settings that would overlap `in` and `out` sessions) |
+| GET, POST `/shifts/{id}/substitutions/` | hr | Temporary manager cover |
+| PATCH, DELETE `/substitutions/{id}/` | hr | Change, or cancel one not yet started |
 
 ### 4.4 Devices and scans
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET, POST `/devices` | admin | List, or register. The key is returned once |
-| POST `/devices/{id}/revoke` | admin | Revoke the key |
-| POST `/scans` | device | Submit a face capture |
+| GET, POST `/devices/` | admin | List, or register. The key is returned once |
+| POST `/devices/{id}/revoke/` | admin | Revoke the key |
+| POST `/scans/` | device | Submit a face capture |
 
 ### 4.5 Sessions and records
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET `/sessions` | hr, mgr | Filter by shift, date, type, status |
-| POST `/sessions` | hr, mgr | Create one the job missed (no auto-create). Body: `shift_id`, `date`, `type`, optional `opening_time`, `close_time`. Sets `scheduled`, `open`, or `closed` based on current time. Duplicate returns 409 |
-| GET `/sessions/{id}` | hr, mgr | Details with records and events |
-| PATCH `/sessions/{id}` | mgr, hr | Edit times of a `scheduled` session, or `close_time` of an `open` one (`close_time > opening_time`; no new times in the past—use `/close` to close now; rejects overlap with the shift's other session) |
-| POST `/sessions/{id}/open`, `/close` | mgr, hr | Act before the schedule does (keeps planned `opening_time`/`close_time`; stores actual times in `opened_at`/`closed_at`) |
-| POST `/sessions/{id}/approve` | mgr | Approve the whole session |
-| POST `/sessions/{id}/manual-entries` | mgr, hr | `employee_id`, `occurred_at`, `reason`. `occurred_at` cannot be in the future, must be within 24 hours after check-in opens, and check-out must be after check-in. A manual check-in after absence marking sets `check_in_at` and updates `absent` to `present` or `late` using `occurred_at` (audited). A mgr cannot enter their own, or enter any after the session is `approved` or `finalized_unreviewed` (409). hr can |
-| GET `/records` | hr, mgr | Filter by date, employee, shift, `incomplete`, `is_manager` |
-| PATCH `/records/{id}` | hr | Correct status or times, `reason` required |
+| GET `/sessions/` | hr, mgr | Filter by shift, date, type, status |
+| POST `/sessions/` | hr, mgr | Create one the job missed (no auto-create). Body: `shift_id`, `date`, `type`, optional `opening_time`, `close_time`. Sets `scheduled`, `open`, or `closed` based on current time. Duplicate returns 409 |
+| GET `/sessions/{id}/` | hr, mgr | Details with records and events |
+| PATCH `/sessions/{id}/` | mgr, hr | Edit times of a `scheduled` session, or `close_time` of an `open` one (`close_time > opening_time`; no new times in the past—use `/close/` to close now; rejects overlap with the shift's other session) |
+| POST `/sessions/{id}/open/`, `/close/` | mgr, hr | Act before the schedule does (keeps planned `opening_time`/`close_time`; stores actual times in `opened_at`/`closed_at`) |
+| POST `/sessions/{id}/approve/` | mgr | Approve the whole session |
+| POST `/sessions/{id}/manual-entries/` | mgr, hr | `employee_id`, `occurred_at`, `reason`. `occurred_at` cannot be in the future, must be within 24 hours after check-in opens, and check-out must be after check-in. A manual check-in after absence marking sets `check_in_at` and updates `absent` to `present` or `late` using `occurred_at` (audited). A mgr cannot enter their own, or enter any after the session is `approved` or `finalized_unreviewed` (409). hr can |
+| GET `/records/` | hr, mgr | Filter by date, employee, shift, `incomplete`, `is_manager` |
+| PATCH `/records/{id}/` | hr | Correct status or times, `reason` required |
 
 ### 4.6 Leave, reports and audit
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET, POST `/leaves` | hr, mgr | List or record. Only switches `absent` and `on_leave` in the same transaction (audited); `present`/`late` stays flagged as a conflict. After the check-in session is `approved` or `finalized_unreviewed`, only `hr` can change it. A mgr cannot record their own. Overlap returns 409 |
-| PATCH, DELETE `/leaves/{id}` | hr, mgr | Change or cancel, same self and post-approval restrictions. Overlap on PATCH returns 409. Deleting or shortening reverses `on_leave` records back to `absent` (audited) |
+| GET, POST `/leaves/` | hr, mgr | List or record. Only switches `absent` and `on_leave` in the same transaction (audited); `present`/`late` stays flagged as a conflict. After the check-in session is `approved` or `finalized_unreviewed`, only `hr` can change it. A mgr cannot record their own. Overlap returns 409 |
+| PATCH, DELETE `/leaves/{id}/` | hr, mgr | Change or cancel, same self and post-approval restrictions. Overlap on PATCH returns 409. Deleting or shortening reverses `on_leave` records back to `absent` (audited) |
 | GET `/reports/attendance.csv` | hr, mgr | By date range and department (`mgr` sees own managed sessions only) |
-| GET `/audit` | hr, admin | Filter by entity, actor, date. admin sees only user and device entries |
+| GET `/audit/` | hr, admin | Filter by entity, actor, date. admin sees only user and device entries |
 
 ## 5. Key operations
 
 ### 5.1 Submit a scan
 
-`POST /scans` · device
+`POST /scans/` · device
 
 Request: multipart, field `image`.
 
@@ -149,7 +149,7 @@ Matching covers employees in all open sessions of the device's department. The m
 
 ### 5.2 Approve a session
 
-`POST /sessions/{id}/approve` · mgr
+`POST /sessions/{id}/approve/` · mgr
 
 Success, 200: the session with status `approved`.
 
