@@ -89,3 +89,43 @@ class MeSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ('id', 'email', 'role', 'must_change_password', 'employee')
+
+
+class UserSerializer(serializers.ModelSerializer):
+    """Read-only representation of a user account without credentials."""
+
+    employee_id = serializers.UUIDField(read_only=True, allow_null=True)
+
+    class Meta:
+        model = User
+        fields = ('id', 'email', 'role', 'employee_id', 'archived_at', 'must_change_password')
+
+
+class UserCreateSerializer(serializers.Serializer):
+    """Validate payload for admin-initiated user creation."""
+
+    email = serializers.EmailField()
+    role = serializers.ChoiceField(choices=User.Role.choices)
+    employee_id = serializers.PrimaryKeyRelatedField(
+        queryset=Employee.objects.all(),
+        required=False,
+        allow_null=True,
+        source='employee',
+    )
+
+    def validate_email(self, value: str) -> str:
+        """Normalize email and reject case-variant duplicates."""
+        normalized = value.strip().lower()
+        if User.objects.filter(email=normalized).exists():
+            raise serializers.ValidationError('A user with this email already exists.')
+        return normalized
+
+    def validate_employee_id(self, employee: Employee | None) -> Employee | None:
+        """Ensure a linked employee is active and not already linked to another user."""
+        if employee is None:
+            return None
+        if employee.deactivated_at is not None:
+            raise serializers.ValidationError('Cannot link a user to a deactivated employee.')
+        if User.objects.filter(employee=employee).exists():
+            raise serializers.ValidationError('This employee is already linked to a user.')
+        return employee

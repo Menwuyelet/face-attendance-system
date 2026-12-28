@@ -26,7 +26,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 - A mgr cannot manually create or change their own attendance or leave.
 - A mgr can add manual entries until a session is `approved` or `finalized_unreviewed`. After that, only hr can.
 - Only the session's manager can approve it. When the manager is unavailable, hr assigns a substitute or corrects records.
-- Users are archived, never deleted. An archived user cannot sign in, and their email stays reserved. An admin can unarchive a user.
+- Users are archived, never deleted. An archived user cannot sign in, and their email stays reserved. An admin can unarchive a user. An admin cannot archive their own account (`403`).
 - A user who must change their password gets `403` on other endpoints (including `/me/`) until they have; `/auth/change-password/` and `/auth/logout/` remain allowed. One-time passwords do not expire in version 1.
 
 ## 3. Errors
@@ -53,10 +53,10 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 | POST `/auth/logout/` | any user | Revoke the refresh token (`200` on success, `403` if token belongs to another user, `400` if invalid or already blacklisted) |
 | POST `/auth/change-password/` | any user | Required at first login. Clears `must_change_password`, revokes all previous access/refresh tokens (`CHECK_REVOKE_TOKEN` + blacklist), and returns a new token pair |
 | GET `/me/` | any user | Own profile (`id`, `email`, `role`, `must_change_password`, and `employee` with department when linked) |
-| GET, POST `/users/` | admin | List, or create with a one-time password |
-| POST `/users/{id}/archive/` | admin | Archive the account and revoke its tokens. No delete (email stays reserved) |
-| POST `/users/{id}/unarchive/` | admin | Restore an archived user account |
-| POST `/users/{id}/reset-password/` | admin | Issue a new one-time password (does not expire in version 1) |
+| GET, POST `/users/` | admin | List (`id`, `email`, `role`, `employee_id`, `archived_at`, `must_change_password`), or create (`email`, `role`, optional active `employee_id`) returning `one_time_password` once (audited, never stored) |
+| POST `/users/{id}/archive/` | admin | Archive the account and revoke its tokens. No delete (email stays reserved; self-archive returns `403`, already archived returns `409`; audited) |
+| POST `/users/{id}/unarchive/` | admin | Restore an archived user account (active user returns `409`; audited) |
+| POST `/users/{id}/reset-password/` | admin | Issue a new `one_time_password` once, set `must_change_password`, and revoke all tokens (does not expire in version 1; archived user returns `409`; audited) |
 
 ### 4.2 Departments and employees
 
