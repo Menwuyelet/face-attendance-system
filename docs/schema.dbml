@@ -1,5 +1,5 @@
 // Attendance tracking system — database schema (DBML)
-// Synced with docs/data-model.md (Version 1.0 · 27 December 2026)
+// Synced with docs/data-model.md (Version 1.0 · 30 December 2026)
 // All timestamps are stored in UTC (timestamptz).
 // Shift dates are computed in one organization time zone.
 
@@ -61,12 +61,12 @@ Table user {
 
 Table shift {
   id uuid [pk]
-  name varchar [not null]
+  name varchar [not null, note: 'Case-insensitive unique per department (shift_department_name_ci_unique)']
   department_id uuid [not null, ref: > department.id]
-  manager_id uuid [not null, ref: > user.id, note: 'Regular manager']
-  start_time time [not null, note: 'Scheduled start in organization time zone']
-  end_time time [not null, note: 'Scheduled end in organization time zone']
-  working_days jsonb [not null, note: 'List of weekday numbers']
+  manager_id uuid [not null, ref: > user.id, note: 'Active user with role shift_manager']
+  start_time time [not null, note: 'Scheduled start in organization time zone; != end_time']
+  end_time time [not null, note: 'Scheduled end in organization time zone; < start_time means night shift']
+  working_days jsonb [not null, note: 'Non-empty list of unique ISO weekday numbers (1=Monday..7=Sunday)']
   grace_period integer [not null, note: 'Minutes; >= 0 and < session_duration - check_in_opens_before']
   check_in_opens_before integer [not null, default: 15, note: 'Minutes before start_time; >= 0']
   check_out_opens_after integer [not null, default: 0, note: 'Minutes after end_time; >= 0']
@@ -78,9 +78,9 @@ Table shift_assignment {
   employee_id uuid [not null, ref: > employee.id]
   shift_id uuid [not null, ref: > shift.id]
   start_date date [not null]
-  end_date date [note: 'Nullable while current; >= start_date']
+  end_date date [note: 'Inclusive last day; nullable means no end; >= start_date']
 
-  Note: 'No overlapping assignments per employee (EXCLUDE using btree_gist or app lock). Employee must belong to shift.department_id. Reassignment starts the next day at the earliest.'
+  Note: 'No overlapping assignments per employee (PostgreSQL ExclusionConstraint with btree_gist on (employee_id, daterange(start_date, end_date, ''[]''))). Employee must belong to shift.department_id. Reassignment starts tomorrow at the earliest.'
 }
 
 Table manager_substitution {

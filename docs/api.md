@@ -1,6 +1,6 @@
 # Attendance tracking system: API design
 
-Version 1.0 · 28 December 2026
+Version 1.0 · 30 December 2026
 
 Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture](architecture.md) · [Decisions](decisions.md) · [Schema (DBML)](schema.dbml)
 
@@ -10,7 +10,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 - Request and response bodies are JSON unless stated otherwise. Image uploads use `multipart/form-data`.
 - Users authenticate with `Authorization: Bearer <access token>`.
 - Devices authenticate with `Authorization: Device <key>`.
-- Paginated list endpoints (`/users/`, `/departments/`, `/employees/`) use page-number pagination (`?page=1&page_size=50`; default `50`, max `100`) and return `{ count, next, previous, results }`.
+- Paginated list endpoints (`/users/`, `/departments/`, `/employees/`, `/shifts/`, `/employees/{id}/shift-assignments/`) use page-number pagination (`?page=1&page_size=50`; default `50`, max `100`) and return `{ count, next, previous, results }`.
 
 ## 2. Roles and access
 
@@ -55,7 +55,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 | POST `/auth/change-password/` | any user | Required at first login. Clears `must_change_password`, revokes all previous access/refresh tokens (`CHECK_REVOKE_TOKEN` + blacklist), and returns a new token pair |
 | GET `/me/` | any user | Own profile (`id`, `email`, `role`, `must_change_password`, and `employee` with department when linked) |
 | GET, POST `/users/` | admin | List (paginated; `id`, `email`, `role`, `employee_id`, `archived_at`, `must_change_password`), or create (`email`, `role`, optional active `employee_id`) returning `one_time_password` once (audited, never stored) |
-| POST `/users/{id}/archive/` | admin | Archive the account and revoke its tokens. No delete (email stays reserved; self-archive returns `403`, already archived returns `409`; audited) |
+| POST `/users/{id}/archive/` | admin | Archive the account and revoke its tokens. No delete (email stays reserved; self-archive returns `403`, already archived or managing a shift returns `409`; audited) |
 | POST `/users/{id}/unarchive/` | admin | Restore an archived user account (active user or user with a deactivated employee returns `409`; audited) |
 | POST `/users/{id}/reset-password/` | admin | Issue a new `one_time_password` once, set `must_change_password`, and revoke all tokens (does not expire in version 1; archived user returns `409`; audited) |
 
@@ -65,22 +65,22 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 |---|---|---|
 | GET `/departments/` | admin, hr, mgr | List (paginated) |
 | POST `/departments/`, PATCH `/departments/{id}/` | hr | Create or rename (case-insensitive unique name; audited) |
-| GET `/employees/` | admin, hr *(mgr denied pending shifts)* | List (paginated), with `department` (UUID) and `active` (`true`/`false`, derived from `deactivated_at` being null) filters (`shift` and `enrolled` pending those models). Admin sees `id`, `name`, `last_name`, `department_id`, and `department_name` only |
+| GET `/employees/` | admin, hr, mgr | List (paginated), with `department` (UUID), `shift` (UUID; `404` if outside `mgr` scope), and `active` (`true`/`false`, derived from `deactivated_at` being null) filters (`enrolled` pending biometrics). `mgr` sees employees with current or future assignments on their managed shifts. `admin` and `mgr` see `id`, `name`, `last_name`, `department_id`, and `department_name` only |
 | POST `/employees/` | hr | Create (`name`, `last_name`, `department_id`; audited) |
-| GET, PATCH `/employees/{id}/` | hr | View or edit (`name`, `last_name`, `department_id`; audited) |
-| POST `/employees/{id}/deactivate/` | hr | Set `deactivated_at` and, in the same transaction, archive any active linked user account, revoke its tokens, and record a separate `user.archived` audit entry (already deactivated returns `409`; audited). Biometric deletion and ending active shift assignment pending those models |
+| GET, PATCH `/employees/{id}/` | hr | View or edit (`name`, `last_name`, `department_id`; changing department with current/future assignments returns `409`; audited) |
+| POST `/employees/{id}/deactivate/` | hr | Set `deactivated_at`, end current shift assignment today, delete future assignments, and archive any active linked user account with token revocation in the same transaction (each change audited; already deactivated or linked user managing a shift returns `409`). Biometric deletion pending biometrics model |
 | PUT `/employees/{id}/biometrics/` | admin | Multipart image and consent. Enroll or replace |
 | DELETE `/employees/{id}/biometrics/` | admin | Withdraw consent, delete face data, and clear `consent_date` (audited) |
-| GET, POST `/employees/{id}/shift-assignments/` | hr | History, or assign from a date (same department only; starts the next day at the earliest) |
-| PATCH `/shift-assignments/{id}/` | hr | End or correct an assignment |
+| GET, POST `/employees/{id}/shift-assignments/` | hr | History (paginated), or assign/reassign from a date (same department only; starts tomorrow at the earliest; ends overlapping current assignment at `start_date - 1`; overlapping future assignment returns `409`; deactivated employee returns `409`; audited) |
+| PATCH `/shift-assignments/{id}/` | hr | Edit `end_date` only (`end_date >= start_date`; past assignments locked `409`; overlap returns `409`; audited) |
 
 ### 4.3 Shifts and substitutions
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET `/shifts/` | hr, mgr | List |
-| POST `/shifts/`, PATCH `/shifts/{id}/` | hr | Create or edit, including the manager |
-| PATCH `/shifts/{id}/session-settings/` | hr, mgr | Opening offsets, duration, and `grace_period` (`grace_period < session_duration - check_in_opens_before`; rejects settings that would overlap `in` and `out` sessions) |
+| GET `/shifts/` | hr, mgr | List (paginated; `mgr` sees only shifts managed today, directly or via substitution) |
+| POST `/shifts/`, PATCH `/shifts/{id}/` | hr | Create or edit, including manager (`active` `shift_manager` only; ISO `working_days` 1–7, no empty/duplicates; `start_time != end_time`; unique name per department CI; changing department with current/future assignments returns `409`; enforces `grace_period` and `in`/`out` non-overlap; audited) |
+| PATCH `/shifts/{id}/session-settings/` | hr, mgr | Opening offsets, duration, and `grace_period` (`grace_period < session_duration - check_in_opens_before`; rejects settings that would overlap `in` and `out` sessions; `mgr` gets `404` outside managed shifts; audited) |
 | GET, POST `/shifts/{id}/substitutions/` | hr | Temporary manager cover |
 | PATCH, DELETE `/substitutions/{id}/` | hr | Change, or cancel one not yet started |
 

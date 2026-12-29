@@ -17,6 +17,9 @@ from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from audit.services import log_audit
 from core.pagination import StandardPageNumberPagination
+from shifts.models import Shift, ShiftAssignment
+from shifts.permissions import IsShiftManager
+from shifts.services import active_or_future_assignments, managed_shifts_for, org_today
 
 from .models import Department, Employee, User
 from .permissions import IsHR, IsSystemAdmin, PasswordChangeNotRequired
@@ -184,6 +187,12 @@ class UserArchiveView(APIView):
                 {'detail': 'User is already archived.'},
                 status=status.HTTP_409_CONFLICT,
             )
+        # TODO: Also reject if user holds a current or future manager_substitution (Part 2).
+        if Shift.objects.filter(manager=user).exists():
+            return Response(
+                {'detail': 'Cannot archive a user who manages a shift.'},
+                status=status.HTTP_409_CONFLICT,
+            )
 
         with transaction.atomic():
             user.archived_at = timezone.now()
@@ -336,23 +345,35 @@ class DepartmentDetailView(APIView):
 
 
 class EmployeeListCreateView(APIView):
-    """List employees (admin/HR, paginated) or create one (HR only)."""
+    """List employees (admin/HR/mgr, paginated) or create one (HR only)."""
 
-    # TODO: Allow shift_manager on GET once shifts and assignments exist to scope results.
-    permission_classes = [IsAuthenticated, PasswordChangeNotRequired, (IsHR | IsSystemAdmin)]
+    permission_classes = [
+        IsAuthenticated,
+        PasswordChangeNotRequired,
+        (IsHR | IsSystemAdmin | IsShiftManager),
+    ]
 
     def get_permissions(self):
-        """Restrict employee creation to HR while allowing admin and HR to list."""
+        """Restrict employee creation to HR while allowing admin, HR, and mgr to list."""
         permissions = [IsAuthenticated(), PasswordChangeNotRequired()]
         if self.request.method == 'POST':
             permissions.append(IsHR())
         else:
-            permissions.append((IsHR | IsSystemAdmin)())
+            permissions.append((IsHR | IsSystemAdmin | IsShiftManager)())
         return permissions
 
     def get(self, request):
         """Return a paginated, filtered list of employees scoped by caller role."""
+        today = org_today()
         queryset = Employee.objects.select_related('department').all()
+
+        managed_shifts = None
+        if request.user.role == User.Role.SHIFT_MANAGER:
+            managed_shifts = managed_shifts_for(request.user, today)
+            assigned_ids = active_or_future_assignments(today).filter(
+                shift__in=managed_shifts
+            ).values_list('employee_id', flat=True)
+            queryset = queryset.filter(id__in=assigned_ids).distinct()
 
         department_param = request.query_params.get('department')
         if department_param is not None:
@@ -361,6 +382,19 @@ class EmployeeListCreateView(APIView):
             except ValueError as exc:
                 raise ValidationError({'department': 'Must be a valid UUID.'}) from exc
             queryset = queryset.filter(department_id=department_uuid)
+
+        shift_param = request.query_params.get('shift')
+        if shift_param is not None:
+            try:
+                shift_uuid = uuid.UUID(shift_param)
+            except ValueError as exc:
+                raise ValidationError({'shift': 'Must be a valid UUID.'}) from exc
+            if managed_shifts is not None and not managed_shifts.filter(pk=shift_uuid).exists():
+                return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
+            shift_emp_ids = active_or_future_assignments(today).filter(
+                shift_id=shift_uuid
+            ).values_list('employee_id', flat=True)
+            queryset = queryset.filter(id__in=shift_emp_ids).distinct()
 
         active_param = request.query_params.get('active')
         if active_param is not None:
@@ -372,14 +406,13 @@ class EmployeeListCreateView(APIView):
             else:
                 raise ValidationError({'active': 'Must be "true" or "false".'})
 
-        # TODO: Support `shift` filter once shifts/assignments exist.
         # TODO: Support `enrolled` filter once biometrics exist.
 
         paginator = StandardPageNumberPagination()
         page = paginator.paginate_queryset(queryset, request, view=self)
         serializer_cls = (
             EmployeeAdminSerializer
-            if request.user.role == User.Role.SYSTEM_ADMIN
+            if request.user.role in (User.Role.SYSTEM_ADMIN, User.Role.SHIFT_MANAGER)
             else EmployeeSerializer
         )
         return paginator.get_paginated_response(serializer_cls(page, many=True).data)
@@ -429,6 +462,14 @@ class EmployeeDetailView(APIView):
         serializer = EmployeeWriteSerializer(employee, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
 
+        new_department = serializer.validated_data.get('department', employee.department)
+        if new_department.pk != employee.department_id:
+            if active_or_future_assignments().filter(employee=employee).exists():
+                return Response(
+                    {'detail': 'Cannot change employee department while current or future assignments exist.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
         with transaction.atomic():
             employee = serializer.save()
             new_value = {
@@ -463,12 +504,20 @@ class EmployeeDeactivateView(APIView):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        linked_user = User.objects.filter(employee=employee).first()
+        # TODO: Also reject if linked_user holds a current or future manager_substitution (Part 2).
+        if linked_user is not None and Shift.objects.filter(manager=linked_user).exists():
+            return Response(
+                {'detail': 'Cannot deactivate an employee whose user manages a shift.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
         now = timezone.now()
+        today = org_today()
         with transaction.atomic():
             employee.deactivated_at = now
             employee.save(update_fields=['deactivated_at'])
             # TODO: Delete biometrics immediately once the biometrics model exists.
-            # TODO: End the employee's active shift assignment on deactivation date once shift_assignment exists.
             log_audit(
                 actor=request.user,
                 action='employee.deactivated',
@@ -478,7 +527,56 @@ class EmployeeDeactivateView(APIView):
                 new_value={'deactivated_at': employee.deactivated_at.isoformat()},
             )
 
-            linked_user = User.objects.filter(employee=employee).first()
+            # End current assignment today and remove future assignments, both audited.
+            current_assignments = ShiftAssignment.objects.filter(
+                employee=employee,
+                start_date__lte=today,
+            ).filter(id__in=active_or_future_assignments(today).values('id'))
+            for assignment in current_assignments:
+                if assignment.end_date != today:
+                    old_assignment = {
+                        'employee_id': str(assignment.employee_id),
+                        'shift_id': str(assignment.shift_id),
+                        'start_date': assignment.start_date.isoformat(),
+                        'end_date': assignment.end_date.isoformat() if assignment.end_date else None,
+                    }
+                    assignment.end_date = today
+                    assignment.save(update_fields=['end_date'])
+                    log_audit(
+                        actor=request.user,
+                        action='shift_assignment.updated',
+                        entity_type='shift_assignment',
+                        entity_id=assignment.id,
+                        old_value=old_assignment,
+                        new_value={
+                            **old_assignment,
+                            'end_date': today.isoformat(),
+                        },
+                        reason='Employee deactivated',
+                    )
+
+            future_assignments = list(
+                ShiftAssignment.objects.filter(employee=employee, start_date__gt=today)
+            )
+            for assignment in future_assignments:
+                old_assignment = {
+                    'employee_id': str(assignment.employee_id),
+                    'shift_id': str(assignment.shift_id),
+                    'start_date': assignment.start_date.isoformat(),
+                    'end_date': assignment.end_date.isoformat() if assignment.end_date else None,
+                }
+                assignment_id = assignment.id
+                assignment.delete()
+                log_audit(
+                    actor=request.user,
+                    action='shift_assignment.deleted',
+                    entity_type='shift_assignment',
+                    entity_id=assignment_id,
+                    old_value=old_assignment,
+                    new_value=None,
+                    reason='Employee deactivated',
+                )
+
             if linked_user is not None and linked_user.archived_at is None:
                 linked_user.archived_at = now
                 linked_user.save(update_fields=['archived_at'])

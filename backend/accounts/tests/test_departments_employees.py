@@ -156,9 +156,11 @@ class DepartmentAndEmployeeAPITests(APITestCase):
         self.client.credentials()
         self.assertEqual(self.client.get(list_url).status_code, status.HTTP_401_UNAUTHORIZED)
 
-        # Manager -> 403 (until shifts/assignments exist)
+        # Manager -> 200 with empty list when they manage no shifts
         self._auth_as(self.manager_user)
-        self.assertEqual(self.client.get(list_url).status_code, status.HTTP_403_FORBIDDEN)
+        mgr_res = self.client.get(list_url)
+        self.assertEqual(mgr_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(mgr_res.data['count'], 0)
 
         # Admin sees ONLY id, name, last_name, department_id, department_name
         self._auth_as(self.admin_user)

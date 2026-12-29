@@ -1,6 +1,6 @@
 # Attendance tracking system: data model
 
-- Version 1.0 · 28 December 2026
+- Version 1.0 · 30 December 2026
 - By: Menu Temesgen
 
 Related documents: [PRD](prd.md) · [Architecture](architecture.md) · [API](api.md) · [Decisions](decisions.md) · [Schema (DBML)](schema.dbml)
@@ -63,7 +63,7 @@ A recurring work schedule owned by a department.
 | `manager_id` | FK user, the regular manager |
 | `start_time` | Scheduled start (time in organization time zone) |
 | `end_time` | Scheduled end (time in organization time zone) |
-| `working_days` | List of weekday numbers |
+| `working_days` | List of ISO weekday numbers (`1=Monday … 7=Sunday`), non-empty, no duplicates |
 | `grace_period` | Allowed lateness in minutes |
 | `check_in_opens_before` | Minutes before `start_time` the check-in session opens, default 15 |
 | `check_out_opens_after` | Minutes after `end_time` the check-out session opens, default 0 |
@@ -202,13 +202,15 @@ Refresh-token revocation uses Django Simple JWT's `token_blacklist` tables in Po
 
 ## Constraints
 
-- Unique: `user.email` (case-insensitive via `user_email_ci_unique`), `user.employee_id` (when set), `department.name` (case-insensitive via `department_name_ci_unique`), `device.key_hash`, `biometrics.employee_id`, `session (shift_id, date, type)`, `record (employee_id, shift_id, date)`
+- Unique: `user.email` (case-insensitive via `user_email_ci_unique`), `user.employee_id` (when set), `department.name` (case-insensitive via `department_name_ci_unique`), `shift (department_id, name)` (case-insensitive via `shift_department_name_ci_unique`), `device.key_hash`, `biometrics.employee_id`, `session (shift_id, date, type)`, `record (employee_id, shift_id, date)`
 - `session.close_time > session.opening_time`.
-- A shift's `in` and `out` sessions must not overlap (settings or edits that would cause overlap are rejected).
+- `shift.start_time != shift.end_time` (night shifts have `end_time < start_time`).
+- A shift's `in` and `out` sessions must not overlap within a shift cycle or across consecutive working days (settings or edits that would cause overlap are rejected).
 - `shift.check_in_opens_before >= 0`, `shift.check_out_opens_after >= 0`, `shift.session_duration > 0`, `shift.grace_period >= 0`.
-- `shift.grace_period < shift.session_duration - shift.check_in_opens_before` (shorter than the time the check-in session stays open after shift start; validated when settings are saved).
-- Employees can only join shifts in their own department (`employee.department_id = shift.department_id`).
-- An employee has at most one shift assignment on any date.
+- `shift.grace_period < shift.session_duration - shift.check_in_opens_before` (shorter than the time the check-in session stays open after shift start; validated on every write path and in DB).
+- `shift.manager_id` must be an active user with the `shift_manager` role.
+- Employees can only join shifts in their own department (`employee.department_id = shift.department_id`). Changing an employee's or shift's department while current or future assignments exist returns `409`.
+- `shift_assignment.end_date` is **inclusive** (null means no end). Overlap prevented by PostgreSQL `ExclusionConstraint` using `btree_gist` on `(employee_id, daterange(start_date, end_date, '[]'))` (returns `409`).
 - Leave ranges for one employee do not overlap.
 - Substitutions for one shift do not overlap. The substitute is a user with the `shift_manager` role.
 - Non-overlap constraints require PostgreSQL `EXCLUDE` (`btree_gist`) or app-level locking; `attendance_event.type = session.type` and the substitute role check require a composite FK/trigger or app-level validation.
@@ -220,10 +222,10 @@ Refresh-token revocation uses Django Simple JWT's `token_blacklist` tables in Po
 ## Rules
 
 - Events are never edited or deleted. Records may be corrected, with an audit entry.
-- Users are archived, never deleted. An archived user cannot sign in and their refresh tokens are blacklisted. Admin can unarchive a user unless their linked employee is deactivated (`409`); the email stays reserved while archived. One-time passwords do not expire in version 1.
+- Users are archived, never deleted. An archived user cannot sign in and their refresh tokens are blacklisted. Archiving a user who manages a shift returns `409`. Admin can unarchive a user unless their linked employee is deactivated (`409`); the email stays reserved while archived. One-time passwords do not expire in version 1.
 - A record is created on the first check-in. When the check-in session closes, a job adds missing records (`absent` or `on_leave`) for that shift and date and never overwrites existing ones.
 - If a session never opened (e.g. worker outage), it moves to `pending_review` with no automatic absences and is shown as missed (`opened_at` is empty).
-- When an employee is deactivated (`deactivated_at` set), biometrics are deleted immediately, their active shift assignment ends that day, existing records are kept, and no new absences are added from that date. If the employee has an active linked user account, that account is archived and its tokens revoked in the same transaction, with its own `user.archived` audit entry (skipped if already archived).
+- When an employee is deactivated (`deactivated_at` set), biometrics are deleted immediately, their current shift assignment ends today (`end_date = today`, audited), future assignments are deleted (audited), existing records are kept, and no new absences are added from that date. If the employee has an active linked user account, that account is archived and its tokens revoked in the same transaction, with its own `user.archived` audit entry (skipped if already archived). Deactivating an employee whose linked user manages a shift returns `409`.
 - Lateness is always measured from `shift.start_time`; arriving exactly at `start_time + grace_period` is `present`.
 - A manual check-in added after absence marking updates the record: sets `check_in_at` and changes `absent` to `present` or `late`, using `occurred_at`, with an audit entry. The absence job still never overwrites existing records.
 - Manual entry `occurred_at` cannot be in the future, must be within 24 hours after check-in opens, and a check-out must be after check-in.
@@ -239,7 +241,7 @@ Refresh-token revocation uses Django Simple JWT's `token_blacklist` tables in Po
 - Scans are accepted only while a session is `open`.
 - A `mgr` can add manual entries until a session is `approved` or `finalized_unreviewed`. After that, only `hr` can.
 - The shift manager or `hr` can create missing sessions, edit `opening_time` and `close_time` of a `scheduled` session, edit only `close_time` of an `open` session (no new times in the past; use close to close now), and open or close sessions manually. Only the session's manager can approve it (`approved_by` and `approved_at` are set on approval). Changing shift settings affects only sessions not yet created. Every change to shift settings or session times is audited.
-- Shift reassignment starts the next day at the earliest.
+- Shift reassignment starts the next day at the earliest. Ending an overlapping current assignment (`start_date - 1 day`) and creating the new one run in the same transaction (both audited). `PATCH /shift-assignments/{id}/` edits `end_date` only; past assignments are locked (`409`).
 - The expected employees are those assigned to the shift on `session.date`.
 - For night shifts, `date` is always the day the shift starts (for both `in`/`out` sessions and `record.date`), even if check-in opens the day before or check-out falls on a non-working day. Opening and close times are full UTC timestamps.
 - `biometrics.encrypted_data` is an encrypted embedding, not a hash or photo. It is deleted when the employee leaves. Withdrawing consent deletes `biometrics` and clears `employee.consent_date`, audited.
