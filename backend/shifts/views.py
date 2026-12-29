@@ -198,13 +198,6 @@ class EmployeeShiftAssignmentListCreateView(APIView):
 
     def post(self, request, employee_pk):
         """Assign an employee to a same-department shift starting tomorrow or later."""
-        employee = get_object_or_404(Employee, pk=employee_pk)
-        if employee.deactivated_at is not None:
-            return Response(
-                {'detail': 'Cannot assign a shift to a deactivated employee.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-
         serializer = ShiftAssignmentCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -213,15 +206,20 @@ class EmployeeShiftAssignmentListCreateView(APIView):
         end_date = serializer.validated_data.get('end_date')
         today = org_today()
 
-        if shift.department_id != employee.department_id:
-            raise ValidationError({'shift_id': 'Employee and shift must be in the same department.'})
         if start_date <= today:
             raise ValidationError({'start_date': 'Reassignment must start tomorrow at the earliest.'})
 
         try:
             with transaction.atomic():
-                # Lock employee row to serialize concurrent reassignments for the same person.
-                Employee.objects.select_for_update().get(pk=employee.pk)
+                # Lock employee row before reading deactivated_at, department, or assignments.
+                employee = get_object_or_404(Employee.objects.select_for_update(), pk=employee_pk)
+                if employee.deactivated_at is not None:
+                    return Response(
+                        {'detail': 'Cannot assign a shift to a deactivated employee.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if shift.department_id != employee.department_id:
+                    raise ValidationError({'shift_id': 'Employee and shift must be in the same department.'})
 
                 # End an overlapping current assignment the day before the new start date.
                 current_assignment = (

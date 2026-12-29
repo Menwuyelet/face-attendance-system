@@ -70,10 +70,10 @@ def validate_shift_timing(
 
     if not working_days:
         errors['working_days'] = 'working_days cannot be empty.'
-    elif len(working_days) != len(set(working_days)):
-        errors['working_days'] = 'working_days cannot contain duplicates.'
     elif any(not isinstance(day, int) or isinstance(day, bool) or day < 1 or day > 7 for day in working_days):
         errors['working_days'] = 'working_days must contain ISO weekday integers from 1 (Monday) to 7 (Sunday).'
+    elif len(working_days) != len(set(working_days)):
+        errors['working_days'] = 'working_days cannot contain duplicates.'
 
     if check_in_opens_before < 0:
         errors['check_in_opens_before'] = 'Must be 0 or greater.'

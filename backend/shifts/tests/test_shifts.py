@@ -197,8 +197,8 @@ class ShiftAndAssignmentAPITests(APITestCase):
         # start_time == end_time rejected
         self.assertEqual(self.client.post(url, {**base, 'end_time': '08:00'}, format='json').status_code, status.HTTP_400_BAD_REQUEST)
 
-        # Invalid working_days rejected (empty, duplicate, out of ISO range)
-        for bad_days in ([], [1, 1], [0, 1], [1, 8]):
+        # Invalid working_days rejected with 400 (empty, duplicate, out of ISO range, non-int/unhashable)
+        for bad_days in ([], [1, 1], [0, 1], [1, 8], [[1]], ['1'], [True], [{'d': 1}]):
             self.assertEqual(self.client.post(url, {**base, 'working_days': bad_days}, format='json').status_code, status.HTTP_400_BAD_REQUEST)
 
         # grace_period >= session_duration - check_in_opens_before rejected on POST
@@ -349,13 +349,36 @@ class ShiftAndAssignmentAPITests(APITestCase):
             status.HTTP_400_BAD_REQUEST,
         )
 
-        # Valid end_date update audited
+        # end_date earlier than today (even when >= start_date) rejected with 400
+        started_earlier = ShiftAssignment.objects.create(
+            employee=self.emp_ops_2,
+            shift=self.shift_a,
+            start_date=self.today - timedelta(days=5),
+            end_date=None,
+        )
+        past_end_res = self.client.patch(
+            reverse('shift-assignments-detail', kwargs={'pk': started_earlier.pk}),
+            {'end_date': (self.today - timedelta(days=1)).isoformat()},
+            format='json',
+        )
+        self.assertEqual(past_end_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('today', str(past_end_res.data['end_date']))
+
+        # Valid end_date updates (today, future, and null) audited
         ok = self.client.patch(
             reverse('shift-assignments-detail', kwargs={'pk': current.pk}),
-            {'end_date': (self.today + timedelta(days=5)).isoformat()},
+            {'end_date': self.today.isoformat()},
             format='json',
         )
         self.assertEqual(ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self.client.patch(
+                reverse('shift-assignments-detail', kwargs={'pk': current.pk}),
+                {'end_date': None},
+                format='json',
+            ).status_code,
+            status.HTTP_200_OK,
+        )
         self.assertTrue(Audit.objects.filter(action='shift_assignment.updated', entity_id=current.id).exists())
 
     def test_department_change_blocked_while_assignments_exist(self):

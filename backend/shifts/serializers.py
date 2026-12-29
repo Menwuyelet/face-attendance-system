@@ -5,7 +5,7 @@ from rest_framework import serializers
 from accounts.models import Department, Employee, User
 
 from .models import Shift, ShiftAssignment
-from .services import validate_shift_timing
+from .services import org_today, validate_shift_timing
 
 
 class ShiftSerializer(serializers.ModelSerializer):
@@ -184,7 +184,7 @@ class ShiftAssignmentUpdateSerializer(serializers.Serializer):
     end_date = serializers.DateField(allow_null=True)
 
     def validate(self, attrs):
-        """Reject edits to fields other than end_date and ensure end_date >= start_date."""
+        """Reject edits to fields other than end_date and enforce start_date/today bounds."""
         disallowed = set(self.initial_data.keys()) - {'end_date'}
         if disallowed:
             raise serializers.ValidationError(
@@ -192,6 +192,9 @@ class ShiftAssignmentUpdateSerializer(serializers.Serializer):
             )
         assignment = self.context['assignment']
         end_date = attrs['end_date']
-        if end_date is not None and end_date < assignment.start_date:
-            raise serializers.ValidationError({'end_date': 'end_date cannot be before start_date.'})
+        if end_date is not None:
+            if end_date < assignment.start_date:
+                raise serializers.ValidationError({'end_date': 'end_date cannot be before start_date.'})
+            if end_date < org_today():
+                raise serializers.ValidationError({'end_date': 'end_date cannot be earlier than today.'})
         return attrs

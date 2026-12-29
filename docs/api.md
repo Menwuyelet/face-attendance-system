@@ -72,7 +72,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 | PUT `/employees/{id}/biometrics/` | admin | Multipart image and consent. Enroll or replace |
 | DELETE `/employees/{id}/biometrics/` | admin | Withdraw consent, delete face data, and clear `consent_date` (audited) |
 | GET, POST `/employees/{id}/shift-assignments/` | hr | History (paginated), or assign/reassign from a date (same department only; starts tomorrow at the earliest; ends overlapping current assignment at `start_date - 1`; overlapping future assignment returns `409`; deactivated employee returns `409`; audited) |
-| PATCH `/shift-assignments/{id}/` | hr | Edit `end_date` only (`end_date >= start_date`; past assignments locked `409`; overlap returns `409`; audited) |
+| PATCH `/shift-assignments/{id}/` | hr | Edit `end_date` only (empty or `>= today` in `ORG_TIME_ZONE`, else `400`; `end_date >= start_date`; past assignments locked `409`; overlap returns `409`; audited) |
 
 ### 4.3 Shifts and substitutions
 

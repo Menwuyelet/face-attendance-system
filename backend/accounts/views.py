@@ -453,24 +453,28 @@ class EmployeeDetailView(APIView):
 
     def patch(self, request, pk):
         """Update employee name, last name, or department and audit the change."""
-        employee = get_object_or_404(Employee.objects.select_related('department'), pk=pk)
-        old_value = {
-            'name': employee.name,
-            'last_name': employee.last_name,
-            'department_id': str(employee.department_id),
-        }
-        serializer = EmployeeWriteSerializer(employee, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-
-        new_department = serializer.validated_data.get('department', employee.department)
-        if new_department.pk != employee.department_id:
-            if active_or_future_assignments().filter(employee=employee).exists():
-                return Response(
-                    {'detail': 'Cannot change employee department while current or future assignments exist.'},
-                    status=status.HTTP_409_CONFLICT,
-                )
-
         with transaction.atomic():
+            # Lock employee row before checking department or existing assignments.
+            employee = get_object_or_404(
+                Employee.objects.select_for_update(of=('self',)).select_related('department'),
+                pk=pk,
+            )
+            old_value = {
+                'name': employee.name,
+                'last_name': employee.last_name,
+                'department_id': str(employee.department_id),
+            }
+            serializer = EmployeeWriteSerializer(employee, data=request.data, partial=True)
+            serializer.is_valid(raise_exception=True)
+
+            new_department = serializer.validated_data.get('department', employee.department)
+            if new_department.pk != employee.department_id:
+                if active_or_future_assignments().filter(employee=employee).exists():
+                    return Response(
+                        {'detail': 'Cannot change employee department while current or future assignments exist.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
             employee = serializer.save()
             new_value = {
                 'name': employee.name,
@@ -497,24 +501,28 @@ class EmployeeDeactivateView(APIView):
 
     def post(self, request, pk):
         """Set deactivated_at, archive any active linked user, and audit both changes."""
-        employee = get_object_or_404(Employee.objects.select_related('department'), pk=pk)
-        if employee.deactivated_at is not None:
-            return Response(
-                {'detail': 'Employee is already deactivated.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-
-        linked_user = User.objects.filter(employee=employee).first()
-        # TODO: Also reject if linked_user holds a current or future manager_substitution (Part 2).
-        if linked_user is not None and Shift.objects.filter(manager=linked_user).exists():
-            return Response(
-                {'detail': 'Cannot deactivate an employee whose user manages a shift.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-
         now = timezone.now()
         today = org_today()
         with transaction.atomic():
+            # Lock employee row before checking deactivated_at, linked user, or assignments.
+            employee = get_object_or_404(
+                Employee.objects.select_for_update(of=('self',)).select_related('department'),
+                pk=pk,
+            )
+            if employee.deactivated_at is not None:
+                return Response(
+                    {'detail': 'Employee is already deactivated.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            linked_user = User.objects.filter(employee=employee).first()
+            # TODO: Also reject if linked_user holds a current or future manager_substitution (Part 2).
+            if linked_user is not None and Shift.objects.filter(manager=linked_user).exists():
+                return Response(
+                    {'detail': 'Cannot deactivate an employee whose user manages a shift.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
             employee.deactivated_at = now
             employee.save(update_fields=['deactivated_at'])
             # TODO: Delete biometrics immediately once the biometrics model exists.
