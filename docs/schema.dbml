@@ -86,12 +86,12 @@ Table shift_assignment {
 Table manager_substitution {
   id uuid [pk]
   shift_id uuid [not null, ref: > shift.id]
-  substitute_id uuid [not null, ref: > user.id, note: 'Must have role shift_manager (app/trigger check)']
+  substitute_id uuid [not null, ref: > user.id, note: 'Active user with role shift_manager; != shift.manager_id']
   start_date date [not null]
-  end_date date [not null, note: '>= start_date']
+  end_date date [not null, note: 'Inclusive last day; >= start_date']
   created_by uuid [not null, ref: > user.id]
 
-  Note: 'No overlapping substitutions per shift (EXCLUDE using btree_gist or app lock).'
+  Note: 'No overlapping substitutions per shift (PostgreSQL ExclusionConstraint with btree_gist on (shift_id, daterange(start_date, end_date, ''[]''))). Same substitute may cover multiple shifts.'
 }
 
 Table biometrics {

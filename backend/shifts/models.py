@@ -1,4 +1,4 @@
-"""Database models for shifts and employee shift assignments."""
+"""Database models for shifts, employee shift assignments, and manager substitutions."""
 
 import uuid
 
@@ -125,3 +125,55 @@ class ShiftAssignment(models.Model):
         """Return a concise description of the assignment range."""
         end = self.end_date.isoformat() if self.end_date else 'ongoing'
         return f'{self.employee_id} -> {self.shift_id} ({self.start_date}..{end})'
+
+
+class ManagerSubstitution(models.Model):
+    """Inclusive date range assigning a substitute shift manager to a shift."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    shift = models.ForeignKey(
+        Shift,
+        on_delete=models.PROTECT,
+        related_name='substitutions',
+    )
+    substitute = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='manager_substitutions',
+    )
+    start_date = models.DateField()
+    end_date = models.DateField()
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='created_substitutions',
+    )
+
+    class Meta:
+        ordering = ['-start_date', 'id']
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(end_date__gte=F('start_date')),
+                name='manager_substitution_end_after_start',
+            ),
+            ExclusionConstraint(
+                name='manager_substitution_no_overlap',
+                expressions=[
+                    ('shift', RangeOperators.EQUAL),
+                    (
+                        Func(
+                            'start_date',
+                            'end_date',
+                            Value('[]'),
+                            function='daterange',
+                            output_field=DateRangeField(),
+                        ),
+                        RangeOperators.OVERLAPS,
+                    ),
+                ],
+            ),
+        ]
+
+    def __str__(self) -> str:
+        """Return a concise description of the substitution range."""
+        return f'{self.shift_id}: {self.substitute_id} ({self.start_date}..{self.end_date})'

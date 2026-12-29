@@ -1,5 +1,6 @@
-"""API views for shift management, session timing settings, and shift assignments."""
+"""API views for shifts, session settings, shift assignments, and manager substitutions."""
 
+import uuid
 from datetime import timedelta
 
 from django.db import IntegrityError, transaction
@@ -15,9 +16,12 @@ from accounts.permissions import IsHR, PasswordChangeNotRequired
 from audit.services import log_audit
 from core.pagination import StandardPageNumberPagination
 
-from .models import Shift, ShiftAssignment
+from .models import ManagerSubstitution, Shift, ShiftAssignment
 from .permissions import IsShiftManager
 from .serializers import (
+    ManagerSubstitutionCreateSerializer,
+    ManagerSubstitutionSerializer,
+    ManagerSubstitutionUpdateSerializer,
     ShiftAssignmentCreateSerializer,
     ShiftAssignmentSerializer,
     ShiftAssignmentUpdateSerializer,
@@ -59,6 +63,40 @@ def _assignment_audit_snapshot(assignment: ShiftAssignment) -> dict:
     }
 
 
+def _parse_optional_uuid(data, key: str) -> uuid.UUID | None:
+    """Extract a UUID value from request data, returning None if absent or invalid."""
+    if not hasattr(data, 'get'):
+        return None
+    raw = data.get(key)
+    if isinstance(raw, uuid.UUID):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    try:
+        return uuid.UUID(raw)
+    except ValueError:
+        return None
+
+
+def _validate_active_shift_manager(user: User, field_name: str) -> None:
+    """Raise ValidationError unless user is an active (unarchived) shift_manager."""
+    if user.role != User.Role.SHIFT_MANAGER:
+        raise ValidationError({field_name: 'User must have the shift_manager role.'})
+    if user.archived_at is not None:
+        raise ValidationError({field_name: 'User account must be active (not archived).'})
+
+
+def _substitution_audit_snapshot(substitution: ManagerSubstitution) -> dict:
+    """Return a JSON-serializable snapshot of a manager substitution for audit records."""
+    return {
+        'shift_id': str(substitution.shift_id),
+        'substitute_id': str(substitution.substitute_id),
+        'start_date': substitution.start_date.isoformat(),
+        'end_date': substitution.end_date.isoformat(),
+        'created_by_id': str(substitution.created_by_id),
+    }
+
+
 class ShiftListCreateView(APIView):
     """List shifts (HR/mgr, paginated) or create a shift (HR only)."""
 
@@ -85,11 +123,19 @@ class ShiftListCreateView(APIView):
         return paginator.get_paginated_response(ShiftSerializer(page, many=True).data)
 
     def post(self, request):
-        """Create a shift and record an audit entry."""
-        serializer = ShiftWriteSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-
+        """Create a shift (locking the target manager row) and record an audit entry."""
+        manager_uuid = _parse_optional_uuid(request.data, 'manager_id')
         with transaction.atomic():
+            # Lock target user before checking role, archived status, and saving.
+            locked_manager = (
+                User.objects.select_for_update().filter(pk=manager_uuid).first()
+                if manager_uuid is not None
+                else None
+            )
+            serializer = ShiftWriteSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            if locked_manager is not None:
+                _validate_active_shift_manager(locked_manager, 'manager_id')
             shift = serializer.save()
             log_audit(
                 actor=request.user,
@@ -110,22 +156,35 @@ class ShiftDetailView(APIView):
     permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsHR]
 
     def patch(self, request, pk):
-        """Update shift fields (blocking department change with active/future assignments)."""
-        shift = get_object_or_404(Shift.objects.select_related('department'), pk=pk)
-        old_value = _shift_audit_snapshot(shift)
-
-        serializer = ShiftWriteSerializer(shift, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-
-        new_department = serializer.validated_data.get('department', shift.department)
-        if new_department.pk != shift.department_id:
-            if active_or_future_assignments().filter(shift=shift).exists():
-                return Response(
-                    {'detail': 'Cannot change shift department while current or future assignments exist.'},
-                    status=status.HTTP_409_CONFLICT,
-                )
-
+        """Update shift fields using lock order user -> shift before checking invariants."""
+        manager_uuid = _parse_optional_uuid(request.data, 'manager_id')
         with transaction.atomic():
+            # Lock order: user (when manager_id is provided) -> shift.
+            locked_manager = (
+                User.objects.select_for_update().filter(pk=manager_uuid).first()
+                if manager_uuid is not None
+                else None
+            )
+            shift = get_object_or_404(
+                Shift.objects.select_for_update(of=('self',)).select_related('department'),
+                pk=pk,
+            )
+            old_value = _shift_audit_snapshot(shift)
+
+            serializer = ShiftWriteSerializer(shift, data=request.data, partial=True)
+            serializer.is_valid(raise_exception=True)
+
+            if locked_manager is not None:
+                _validate_active_shift_manager(locked_manager, 'manager_id')
+
+            new_department = serializer.validated_data.get('department', shift.department)
+            if new_department.pk != shift.department_id:
+                if active_or_future_assignments().filter(shift=shift).exists():
+                    return Response(
+                        {'detail': 'Cannot change shift department while current or future assignments exist.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
             shift = serializer.save()
             log_audit(
                 actor=request.user,
@@ -201,7 +260,7 @@ class EmployeeShiftAssignmentListCreateView(APIView):
         serializer = ShiftAssignmentCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        shift = serializer.validated_data['shift']
+        shift_id = serializer.validated_data['shift'].pk
         start_date = serializer.validated_data['start_date']
         end_date = serializer.validated_data.get('end_date')
         today = org_today()
@@ -211,8 +270,9 @@ class EmployeeShiftAssignmentListCreateView(APIView):
 
         try:
             with transaction.atomic():
-                # Lock employee row before reading deactivated_at, department, or assignments.
+                # Lock order: employee -> shift; re-check invariants after locking.
                 employee = get_object_or_404(Employee.objects.select_for_update(), pk=employee_pk)
+                shift = get_object_or_404(Shift.objects.select_for_update(), pk=shift_id)
                 if employee.deactivated_at is not None:
                     return Response(
                         {'detail': 'Cannot assign a shift to a deactivated employee.'},
@@ -311,3 +371,173 @@ class ShiftAssignmentDetailView(APIView):
             raise
 
         return Response(ShiftAssignmentSerializer(assignment).data, status=status.HTTP_200_OK)
+
+
+class ShiftSubstitutionListCreateView(APIView):
+    """HR-only endpoint to list or create temporary manager substitutions for a shift."""
+
+    permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsHR]
+
+    def get(self, request, shift_pk):
+        """Return a paginated list of manager substitutions for the given shift."""
+        shift = get_object_or_404(Shift, pk=shift_pk)
+        substitutions = ManagerSubstitution.objects.select_related('substitute').filter(shift=shift)
+        paginator = StandardPageNumberPagination()
+        page = paginator.paginate_queryset(substitutions, request, view=self)
+        return paginator.get_paginated_response(ManagerSubstitutionSerializer(page, many=True).data)
+
+    def post(self, request, shift_pk):
+        """Create a manager substitution (lock order: user -> shift) and audit it."""
+        today = org_today()
+        substitute_uuid = _parse_optional_uuid(request.data, 'substitute_id')
+
+        try:
+            with transaction.atomic():
+                # Lock order: user (substitute) -> shift.
+                locked_substitute = (
+                    User.objects.select_for_update().filter(pk=substitute_uuid).first()
+                    if substitute_uuid is not None
+                    else None
+                )
+                shift = get_object_or_404(Shift.objects.select_for_update(), pk=shift_pk)
+
+                serializer = ManagerSubstitutionCreateSerializer(
+                    data=request.data,
+                    context={'today': today},
+                )
+                serializer.is_valid(raise_exception=True)
+
+                if locked_substitute is not None:
+                    _validate_active_shift_manager(locked_substitute, 'substitute_id')
+                    if locked_substitute.pk == shift.manager_id:
+                        raise ValidationError(
+                            {'substitute_id': 'Substitute cannot be the shift\'s regular manager.'}
+                        )
+
+                substitution = ManagerSubstitution.objects.create(
+                    shift=shift,
+                    substitute=locked_substitute,
+                    start_date=serializer.validated_data['start_date'],
+                    end_date=serializer.validated_data['end_date'],
+                    created_by=request.user,
+                )
+                log_audit(
+                    actor=request.user,
+                    action='manager_substitution.created',
+                    entity_type='manager_substitution',
+                    entity_id=substitution.id,
+                    old_value=None,
+                    new_value=_substitution_audit_snapshot(substitution),
+                )
+        except IntegrityError as exc:
+            if is_exclusion_violation(exc):
+                return Response(
+                    {'detail': 'Substitution overlaps an existing substitution for this shift.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            raise
+
+        substitution = ManagerSubstitution.objects.select_related('substitute').get(pk=substitution.pk)
+        return Response(ManagerSubstitutionSerializer(substitution).data, status=status.HTTP_201_CREATED)
+
+
+class ShiftSubstitutionDetailView(APIView):
+    """HR-only endpoint to edit or cancel a manager substitution."""
+
+    permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsHR]
+
+    def patch(self, request, pk):
+        """Update an upcoming substitution or extend/shorten end_date of an ongoing one."""
+        today = org_today()
+        peek = get_object_or_404(
+            ManagerSubstitution.objects.only('id', 'shift_id', 'substitute_id'),
+            pk=pk,
+        )
+        substitute_uuid = _parse_optional_uuid(request.data, 'substitute_id')
+
+        try:
+            with transaction.atomic():
+                # Lock order: user (when substitute_id is provided) -> shift -> substitution.
+                locked_substitute = (
+                    User.objects.select_for_update().filter(pk=substitute_uuid).first()
+                    if substitute_uuid is not None
+                    else None
+                )
+                shift = get_object_or_404(Shift.objects.select_for_update(), pk=peek.shift_id)
+                substitution = get_object_or_404(
+                    ManagerSubstitution.objects.select_for_update(of=('self',)).select_related('substitute'),
+                    pk=pk,
+                )
+                if substitution.end_date < today:
+                    return Response(
+                        {'detail': 'Past substitutions cannot be edited.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                old_snapshot = _substitution_audit_snapshot(substitution)
+                serializer = ManagerSubstitutionUpdateSerializer(
+                    data=request.data,
+                    context={'substitution': substitution, 'shift': shift, 'today': today},
+                )
+                serializer.is_valid(raise_exception=True)
+
+                new_substitute = serializer.validated_data.get('substitute', substitution.substitute)
+                if locked_substitute is not None and new_substitute.pk == locked_substitute.pk:
+                    _validate_active_shift_manager(locked_substitute, 'substitute_id')
+                    if locked_substitute.pk == shift.manager_id:
+                        raise ValidationError(
+                            {'substitute_id': 'Substitute cannot be the shift\'s regular manager.'}
+                        )
+                    substitution.substitute = locked_substitute
+
+                if 'start_date' in serializer.validated_data:
+                    substitution.start_date = serializer.validated_data['start_date']
+                if 'end_date' in serializer.validated_data:
+                    substitution.end_date = serializer.validated_data['end_date']
+
+                substitution.save(update_fields=['substitute', 'start_date', 'end_date'])
+                log_audit(
+                    actor=request.user,
+                    action='manager_substitution.updated',
+                    entity_type='manager_substitution',
+                    entity_id=substitution.id,
+                    old_value=old_snapshot,
+                    new_value=_substitution_audit_snapshot(substitution),
+                )
+        except IntegrityError as exc:
+            if is_exclusion_violation(exc):
+                return Response(
+                    {'detail': 'Substitution overlaps an existing substitution for this shift.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            raise
+
+        substitution = ManagerSubstitution.objects.select_related('substitute').get(pk=substitution.pk)
+        return Response(ManagerSubstitutionSerializer(substitution).data, status=status.HTTP_200_OK)
+
+    def delete(self, request, pk):
+        """Cancel a substitution only if it has not yet started (start_date > today)."""
+        today = org_today()
+        with transaction.atomic():
+            substitution = get_object_or_404(
+                ManagerSubstitution.objects.select_for_update(),
+                pk=pk,
+            )
+            if substitution.start_date <= today:
+                return Response(
+                    {'detail': 'Cannot cancel a substitution that has already started.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            old_snapshot = _substitution_audit_snapshot(substitution)
+            substitution_id = substitution.id
+            substitution.delete()
+            log_audit(
+                actor=request.user,
+                action='manager_substitution.deleted',
+                entity_type='manager_substitution',
+                entity_id=substitution_id,
+                old_value=old_snapshot,
+                new_value=None,
+            )
+
+        return Response(status=status.HTTP_204_NO_CONTENT)

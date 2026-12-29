@@ -8,7 +8,7 @@ from django.db.models import Q, QuerySet
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from .models import Shift, ShiftAssignment
+from .models import ManagerSubstitution, Shift, ShiftAssignment
 
 MINUTES_PER_DAY = 24 * 60
 
@@ -22,17 +22,32 @@ def org_today() -> date:
 def managed_shifts_for(user, on_date: date | None = None) -> QuerySet[Shift]:
     """Return shifts managed by user on on_date (defaults to org_today()).
 
-    Currently checks direct shift.manager assignment.
-    TODO: Include active manager_substitution rows covering on_date in Part 2.
+    A regular manager loses access to any shift covered by an active substitution
+    on on_date, and a substitute gains access for the inclusive substitution range.
     """
-    _ = on_date or org_today()
-    return Shift.objects.filter(manager=user)
+    target_date = on_date or org_today()
+    active_subs = ManagerSubstitution.objects.filter(
+        start_date__lte=target_date,
+        end_date__gte=target_date,
+    )
+    substituted_shift_ids = active_subs.values('shift_id')
+    sub_for_user_shift_ids = active_subs.filter(substitute=user).values('shift_id')
+    return Shift.objects.filter(
+        (Q(manager=user) & ~Q(id__in=substituted_shift_ids))
+        | Q(id__in=sub_for_user_shift_ids)
+    ).distinct()
 
 
 def active_or_future_assignments(on_date: date | None = None) -> QuerySet[ShiftAssignment]:
     """Return shift assignments that have not ended before on_date."""
     today = on_date or org_today()
     return ShiftAssignment.objects.filter(Q(end_date__isnull=True) | Q(end_date__gte=today))
+
+
+def active_or_future_substitutions(user, on_date: date | None = None) -> QuerySet[ManagerSubstitution]:
+    """Return manager substitutions for user that have not ended before on_date."""
+    today = on_date or org_today()
+    return ManagerSubstitution.objects.filter(substitute=user, end_date__gte=today)
 
 
 def _to_minutes(value: time) -> int:

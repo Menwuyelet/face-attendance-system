@@ -1,10 +1,10 @@
-"""Serializers for shifts and employee shift assignments."""
+"""Serializers for shifts, employee shift assignments, and manager substitutions."""
 
 from rest_framework import serializers
 
 from accounts.models import Department, Employee, User
 
-from .models import Shift, ShiftAssignment
+from .models import ManagerSubstitution, Shift, ShiftAssignment
 from .services import org_today, validate_shift_timing
 
 
@@ -197,4 +197,94 @@ class ShiftAssignmentUpdateSerializer(serializers.Serializer):
                 raise serializers.ValidationError({'end_date': 'end_date cannot be before start_date.'})
             if end_date < org_today():
                 raise serializers.ValidationError({'end_date': 'end_date cannot be earlier than today.'})
+        return attrs
+
+
+class ManagerSubstitutionSerializer(serializers.ModelSerializer):
+    """Read-only representation of a manager substitution."""
+
+    shift_id = serializers.UUIDField(read_only=True)
+    substitute_id = serializers.UUIDField(read_only=True)
+    substitute_email = serializers.EmailField(source='substitute.email', read_only=True)
+    created_by_id = serializers.UUIDField(read_only=True)
+
+    class Meta:
+        model = ManagerSubstitution
+        fields = (
+            'id',
+            'shift_id',
+            'substitute_id',
+            'substitute_email',
+            'start_date',
+            'end_date',
+            'created_by_id',
+        )
+
+
+class ManagerSubstitutionCreateSerializer(serializers.Serializer):
+    """Validate payload for creating a manager substitution."""
+
+    substitute_id = serializers.PrimaryKeyRelatedField(
+        queryset=User.objects.all(),
+        source='substitute',
+    )
+    start_date = serializers.DateField()
+    end_date = serializers.DateField()
+
+    def validate(self, attrs):
+        """Enforce today-or-later start_date and end_date >= start_date."""
+        today = self.context.get('today') or org_today()
+        start_date = attrs['start_date']
+        end_date = attrs['end_date']
+        if start_date < today:
+            raise serializers.ValidationError({'start_date': 'start_date cannot be in the past.'})
+        if end_date < start_date:
+            raise serializers.ValidationError({'end_date': 'end_date cannot be before start_date.'})
+        return attrs
+
+
+class ManagerSubstitutionUpdateSerializer(serializers.Serializer):
+    """Validate partial updates to a manager substitution."""
+
+    substitute_id = serializers.PrimaryKeyRelatedField(
+        queryset=User.objects.all(),
+        source='substitute',
+        required=False,
+    )
+    start_date = serializers.DateField(required=False)
+    end_date = serializers.DateField(required=False)
+
+    def validate(self, attrs):
+        """Enforce allowed fields and date bounds for upcoming vs ongoing substitutions."""
+        disallowed = set(self.initial_data.keys()) - {'substitute_id', 'start_date', 'end_date'}
+        if disallowed:
+            raise serializers.ValidationError(
+                {field: 'This field cannot be edited on a substitution.' for field in sorted(disallowed)}
+            )
+
+        substitution = self.context['substitution']
+        today = self.context.get('today') or org_today()
+        is_ongoing = substitution.start_date <= today
+
+        new_start = attrs.get('start_date', substitution.start_date)
+        new_end = attrs.get('end_date', substitution.end_date)
+        new_substitute = attrs.get('substitute', substitution.substitute)
+
+        if is_ongoing:
+            errors = {}
+            if new_start != substitution.start_date:
+                errors['start_date'] = 'start_date cannot be changed once a substitution has started.'
+            if new_substitute.pk != substitution.substitute_id:
+                errors['substitute_id'] = 'substitute_id cannot be changed once a substitution has started.'
+            if new_end < today:
+                errors['end_date'] = 'end_date cannot be earlier than today.'
+            if errors:
+                raise serializers.ValidationError(errors)
+        else:
+            if new_start < today:
+                raise serializers.ValidationError({'start_date': 'start_date cannot be in the past.'})
+
+        if new_end < new_start:
+            raise serializers.ValidationError({'end_date': 'end_date cannot be before start_date.'})
+
         return attrs

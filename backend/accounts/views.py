@@ -19,7 +19,12 @@ from audit.services import log_audit
 from core.pagination import StandardPageNumberPagination
 from shifts.models import Shift, ShiftAssignment
 from shifts.permissions import IsShiftManager
-from shifts.services import active_or_future_assignments, managed_shifts_for, org_today
+from shifts.services import (
+    active_or_future_assignments,
+    active_or_future_substitutions,
+    managed_shifts_for,
+    org_today,
+)
 
 from .models import Department, Employee, User
 from .permissions import IsHR, IsSystemAdmin, PasswordChangeNotRequired
@@ -178,23 +183,29 @@ class UserArchiveView(APIView):
     permission_classes = [IsAuthenticated, PasswordChangeNotRequired, IsSystemAdmin]
 
     def post(self, request, pk):
-        """Archive the target user (forbidding self-archive) and audit the change."""
-        user = get_object_or_404(User, pk=pk)
-        if user.pk == request.user.pk:
-            raise PermissionDenied('You cannot archive your own account.')
-        if user.archived_at is not None:
-            return Response(
-                {'detail': 'User is already archived.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-        # TODO: Also reject if user holds a current or future manager_substitution (Part 2).
-        if Shift.objects.filter(manager=user).exists():
-            return Response(
-                {'detail': 'Cannot archive a user who manages a shift.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-
+        """Archive the target user after locking and checking managed shifts/substitutions."""
+        today = org_today()
         with transaction.atomic():
+            # Lock user row before checking archived status, managed shifts, or substitutions.
+            user = get_object_or_404(User.objects.select_for_update(), pk=pk)
+            if user.pk == request.user.pk:
+                raise PermissionDenied('You cannot archive your own account.')
+            if user.archived_at is not None:
+                return Response(
+                    {'detail': 'User is already archived.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if Shift.objects.filter(manager=user).exists():
+                return Response(
+                    {'detail': 'Cannot archive a user who manages a shift.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if active_or_future_substitutions(user, today).exists():
+                return Response(
+                    {'detail': 'Cannot archive a user with a current or future substitution.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
             user.archived_at = timezone.now()
             user.save(update_fields=['archived_at'])
             _revoke_all_refresh_tokens(user)
@@ -515,13 +526,26 @@ class EmployeeDeactivateView(APIView):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            linked_user = User.objects.filter(employee=employee).first()
-            # TODO: Also reject if linked_user holds a current or future manager_substitution (Part 2).
-            if linked_user is not None and Shift.objects.filter(manager=linked_user).exists():
-                return Response(
-                    {'detail': 'Cannot deactivate an employee whose user manages a shift.'},
-                    status=status.HTTP_409_CONFLICT,
-                )
+            # Lock order: employee -> user. Check managed shifts/substitutions after locking user.
+            linked_user_id = (
+                User.objects.filter(employee=employee).values_list('id', flat=True).first()
+            )
+            linked_user = (
+                User.objects.select_for_update().get(pk=linked_user_id)
+                if linked_user_id is not None
+                else None
+            )
+            if linked_user is not None:
+                if Shift.objects.filter(manager=linked_user).exists():
+                    return Response(
+                        {'detail': 'Cannot deactivate an employee whose user manages a shift.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if active_or_future_substitutions(linked_user, today).exists():
+                    return Response(
+                        {'detail': 'Cannot deactivate an employee whose user holds a current or future substitution.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
 
             employee.deactivated_at = now
             employee.save(update_fields=['deactivated_at'])
