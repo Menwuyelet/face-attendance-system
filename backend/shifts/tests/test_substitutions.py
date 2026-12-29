@@ -502,3 +502,118 @@ class ManagerSubstitutionAPITests(APITestCase):
             self.client.post(reverse('users-archive', kwargs={'pk': self.mgr_b.pk})).status_code,
             status.HTTP_200_OK,
         )
+
+    def test_change_shift_manager_blocked_by_current_or_future_substitution_on_same_shift(self):
+        """Return 409 when changing manager_id to a user substituting on that same shift."""
+        self._auth_as(self.hr_user)
+        patch_url = reverse('shifts-detail', kwargs={'pk': self.shift_a.pk})
+
+        # Current substitution on shift_a blocks changing shift_a.manager to mgr_b.
+        current_sub = ManagerSubstitution.objects.create(
+            shift=self.shift_a,
+            substitute=self.mgr_b,
+            start_date=self.today,
+            end_date=self.today + timedelta(days=2),
+            created_by=self.hr_user,
+        )
+        res = self.client.patch(patch_url, {'manager_id': str(self.mgr_b.id)}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+
+        # Future substitution on shift_a also blocks it.
+        current_sub.delete()
+        future_sub = ManagerSubstitution.objects.create(
+            shift=self.shift_a,
+            substitute=self.mgr_b,
+            start_date=self.today + timedelta(days=3),
+            end_date=self.today + timedelta(days=5),
+            created_by=self.hr_user,
+        )
+        res = self.client.patch(patch_url, {'manager_id': str(self.mgr_b.id)}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_409_CONFLICT)
+
+        # Current/future substitution on a DIFFERENT shift does not block.
+        future_sub.delete()
+        ManagerSubstitution.objects.create(
+            shift=self.shift_b,
+            substitute=self.mgr_b,
+            start_date=self.today,
+            end_date=self.today + timedelta(days=3),
+            created_by=self.hr_user,
+        )
+        # Past-only substitution on shift_a also does not block.
+        ManagerSubstitution.objects.create(
+            shift=self.shift_a,
+            substitute=self.mgr_b,
+            start_date=self.today - timedelta(days=5),
+            end_date=self.today - timedelta(days=1),
+            created_by=self.hr_user,
+        )
+        res = self.client.patch(patch_url, {'manager_id': str(self.mgr_b.id)}, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['manager_id'], str(self.mgr_b.id))
+
+    def test_manager_id_and_substitute_id_require_uuid_strings(self):
+        """Reject non-string or malformed UUID values for manager_id and substitute_id with 400."""
+        self._auth_as(self.hr_user)
+        sub = ManagerSubstitution.objects.create(
+            shift=self.shift_a,
+            substitute=self.mgr_b,
+            start_date=self.today + timedelta(days=3),
+            end_date=self.today + timedelta(days=5),
+            created_by=self.hr_user,
+        )
+        shift_create_url = reverse('shifts-list-create')
+        shift_patch_url = reverse('shifts-detail', kwargs={'pk': self.shift_a.pk})
+        sub_create_url = reverse('shift-substitutions-list-create', kwargs={'shift_pk': self.shift_a.pk})
+        sub_patch_url = reverse('substitutions-detail', kwargs={'pk': sub.pk})
+
+        invalid_values = [None, 123, True, ['not-a-uuid'], {'id': str(self.mgr_b.id)}, 'not-a-uuid', '']
+        for bad_value in invalid_values:
+            with self.subTest(bad_value=bad_value):
+                self.assertEqual(
+                    self.client.post(
+                        shift_create_url,
+                        {
+                            'name': 'Swing',
+                            'department_id': str(self.ops.id),
+                            'manager_id': bad_value,
+                            'start_time': '12:00:00',
+                            'end_time': '20:00:00',
+                            'working_days': [1, 2, 3, 4, 5],
+                            'grace_period': 10,
+                        },
+                        format='json',
+                    ).status_code,
+                    status.HTTP_400_BAD_REQUEST,
+                )
+                self.assertEqual(
+                    self.client.patch(shift_patch_url, {'manager_id': bad_value}, format='json').status_code,
+                    status.HTTP_400_BAD_REQUEST,
+                )
+                self.assertEqual(
+                    self.client.post(
+                        sub_create_url,
+                        {
+                            'substitute_id': bad_value,
+                            'start_date': (self.today + timedelta(days=10)).isoformat(),
+                            'end_date': (self.today + timedelta(days=12)).isoformat(),
+                        },
+                        format='json',
+                    ).status_code,
+                    status.HTTP_400_BAD_REQUEST,
+                )
+                self.assertEqual(
+                    self.client.patch(sub_patch_url, {'substitute_id': bad_value}, format='json').status_code,
+                    status.HTTP_400_BAD_REQUEST,
+                )
+
+        # Also reject a list containing a valid UUID string so no container value skips the lock.
+        valid_list = [str(self.mgr_b.id)]
+        self.assertEqual(
+            self.client.patch(shift_patch_url, {'manager_id': valid_list}, format='json').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(sub_patch_url, {'substitute_id': valid_list}, format='json').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )

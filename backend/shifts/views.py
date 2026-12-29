@@ -31,6 +31,7 @@ from .serializers import (
 )
 from .services import (
     active_or_future_assignments,
+    active_or_future_substitutions,
     is_exclusion_violation,
     managed_shifts_for,
     org_today,
@@ -64,18 +65,16 @@ def _assignment_audit_snapshot(assignment: ShiftAssignment) -> dict:
 
 
 def _parse_optional_uuid(data, key: str) -> uuid.UUID | None:
-    """Extract a UUID value from request data, returning None if absent or invalid."""
-    if not hasattr(data, 'get'):
+    """Parse key from request data as a UUID string, raising 400 for any non-UUID value."""
+    if not hasattr(data, 'get') or key not in data:
         return None
     raw = data.get(key)
-    if isinstance(raw, uuid.UUID):
-        return raw
     if not isinstance(raw, str):
-        return None
+        raise ValidationError({key: 'Must be a valid UUID string.'})
     try:
         return uuid.UUID(raw)
-    except ValueError:
-        return None
+    except ValueError as exc:
+        raise ValidationError({key: 'Must be a valid UUID string.'}) from exc
 
 
 def _validate_active_shift_manager(user: User, field_name: str) -> None:
@@ -157,6 +156,7 @@ class ShiftDetailView(APIView):
 
     def patch(self, request, pk):
         """Update shift fields using lock order user -> shift before checking invariants."""
+        today = org_today()
         manager_uuid = _parse_optional_uuid(request.data, 'manager_id')
         with transaction.atomic():
             # Lock order: user (when manager_id is provided) -> shift.
@@ -176,6 +176,14 @@ class ShiftDetailView(APIView):
 
             if locked_manager is not None:
                 _validate_active_shift_manager(locked_manager, 'manager_id')
+
+            new_manager = serializer.validated_data.get('manager', shift.manager)
+            if new_manager.pk != shift.manager_id:
+                if active_or_future_substitutions(new_manager, today).filter(shift=shift).exists():
+                    return Response(
+                        {'detail': 'Cannot assign a manager who holds a current or future substitution on this shift.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
 
             new_department = serializer.validated_data.get('department', shift.department)
             if new_department.pk != shift.department_id:
