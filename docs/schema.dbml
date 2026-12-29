@@ -104,10 +104,10 @@ Table leave {
   id uuid [pk]
   employee_id uuid [not null, ref: > employee.id]
   start_date date [not null]
-  end_date date [not null, note: '>= start_date']
-  reason text [not null]
+  end_date date [not null, note: 'Inclusive last day; >= start_date']
+  reason text [not null, note: 'Non-blank after trimming']
 
-  Note: 'No overlapping leave ranges per employee (EXCLUDE using btree_gist or app lock).'
+  Note: 'No overlapping leave ranges per employee (PostgreSQL ExclusionConstraint with btree_gist on (employee_id, daterange(start_date, end_date, ''[]''))).'
 }
 
 Table session {

@@ -10,7 +10,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 - Request and response bodies are JSON unless stated otherwise. Image uploads use `multipart/form-data`.
 - Users authenticate with `Authorization: Bearer <access token>`.
 - Devices authenticate with `Authorization: Device <key>`.
-- Paginated list endpoints (`/users/`, `/departments/`, `/employees/`, `/shifts/`, `/employees/{id}/shift-assignments/`, `/shifts/{id}/substitutions/`) use page-number pagination (`?page=1&page_size=50`; default `50`, max `100`) and return `{ count, next, previous, results }`.
+- Paginated list endpoints (`/users/`, `/departments/`, `/employees/`, `/shifts/`, `/employees/{id}/shift-assignments/`, `/shifts/{id}/substitutions/`, `/leaves/`) use page-number pagination (`?page=1&page_size=50`; default `50`, max `100`) and return `{ count, next, previous, results }`.
 
 ## 2. Roles and access
 
@@ -110,8 +110,8 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET, POST `/leaves/` | hr, mgr | List or record. Only switches `absent` and `on_leave` in the same transaction (audited); `present`/`late` stays flagged as a conflict. After the check-in session is `approved` or `finalized_unreviewed`, only `hr` can change it. A mgr cannot record their own. Overlap returns 409 |
-| PATCH, DELETE `/leaves/{id}/` | hr, mgr | Change or cancel, same self and post-approval restrictions. Overlap on PATCH returns 409. Deleting or shortening reverses `on_leave` records back to `absent` (audited) |
+| GET, POST `/leaves/` | hr, mgr | List (paginated; filters: `employee`, `shift` (`404` if outside `mgr` scope), `start_date`/`end_date` overlap; returns `id`, `employee_id`, `employee_name`, `start_date`, `end_date`, `reason`) or record (`employee_id` UUID string, required inclusive `start_date`/`end_date`, non-blank `reason`; past dates allowed with audit and reason; deactivated employee returns `409`; overlap returns `409`; audited). `mgr` scope covers employees with current or future assignments on shifts managed today (including substitutions); `mgr` cannot view (`GET` excludes), create, edit, or delete their own leave (`403`). Record switching (`absent` ↔ `on_leave`) and post-approval/finalization `mgr` block pending Session/Record models |
+| PATCH, DELETE `/leaves/{id}/` | hr, mgr | Edit `start_date`, `end_date`, or `reason` (`employee_id` immutable; non-blank `reason`) or cancel (`reason` required via body or query param when deleting leave covering past dates `start_date < today`), same `mgr` scope (`404`), self-leave (`403`), and deactivated employee (`409`) rules. Overlap on PATCH returns `409`; audited. Record reversal pending Session/Record models |
 | GET `/reports/attendance.csv` | hr, mgr | By date range and department (`mgr` sees own managed sessions only) |
 | GET `/audit/` | hr, admin | Filter by entity, actor, date. admin sees only user and device entries |
 

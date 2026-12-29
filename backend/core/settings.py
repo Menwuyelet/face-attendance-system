@@ -100,6 +100,7 @@ INSTALLED_APPS = [
     'accounts',
     'audit',
     'shifts',
+    'leaves',
 ]
 
 MIDDLEWARE = [
