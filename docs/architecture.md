@@ -74,7 +74,7 @@ sequenceDiagram
     end
 ```
 
-The photo is discarded after the request. Scans are accepted only while a session is `open`, and the type of the open session (`in` or `out`) classifies the scan. In either session, the first scan counts and repeats are ignored. Lateness is always measured from `shift.start_time`; arriving exactly at `start_time + grace_period` is `present`. A check-in while on leave sets `status` to `present` or `late`, with the conflict derived from `leave`. A check-out with no check-in saves `check_out_at`, keeps `status` as `absent` (or `on_leave` if already on leave), and is flagged as incomplete. If the check-in session was missed (`opened_at` empty), a check-out creates the record as `present`, flagged `incomplete`, not `absent`. A record is incomplete **only** when exactly one of `check_in_at` and `check_out_at` is set (derived, not a new status). All timestamps are stored in UTC; shift dates are computed in one organization time zone. A unique constraint on `record (employee_id, shift_id, date)` keeps one record per employee per shift per day.
+The photo is discarded after the request. Scans are accepted only while a session is `open`, and the type of the open session (`in` or `out`) classifies the scan. In either session, the first scan counts and repeats are ignored. Lateness is always measured from `shift.start_time`; arriving exactly at `start_time + grace_period` is `present`. A check-in while on leave sets `status` to `present` or `late`, with the conflict derived from `leave`. A check-out with no check-in saves `check_out_at`, keeps existing `status` as `absent` or `on_leave`, and is flagged as incomplete. With no existing record, it creates `on_leave` if leave covers `session.date`, else `present` only if the check-in session was missed (never opened and past its window, or does not exist), else `absent`, flagged `incomplete`. A record is incomplete **only** when exactly one of `check_in_at` and `check_out_at` is set (derived, not a new status). All timestamps are stored in UTC; shift dates are computed in one organization time zone. A unique constraint on `record (employee_id, shift_id, date)` keeps one record per employee per shift per day.
 
 ## 5. Session lifecycle
 
@@ -93,7 +93,7 @@ stateDiagram-v2
     finalized_unreviewed --> [*]
 ```
 
-Each session is reviewed separately as a whole by its manager (`hr` cannot approve; the regular manager cannot see substituted sessions). Manual open/close keeps planned `opening_time` and `close_time` unchanged and stores actual times in `opened_at` and `closed_at`. Approval sets `approved_by` and `approved_at`, closing sets `closed_at`, and entering `pending_review` sets `pending_review_at`. GM/HR can still correct records afterwards, with a reason and an audit entry.
+Each session is reviewed separately as a whole by its manager (`hr` cannot approve; the regular manager cannot see substituted sessions). Manual open/close keeps planned `opening_time` and `close_time` unchanged and stores actual times in `opened_at` and `closed_at` (manual open is allowed only from 60 minutes before planned `opening_time`). Approval sets `approved_by` and `approved_at`, closing sets `closed_at`, and entering `pending_review` sets `pending_review_at`. GM/HR can still correct records afterwards, with a reason and an audit entry.
 
 ## 6. Background jobs
 
@@ -111,7 +111,7 @@ Biometric data is deleted immediately by the API when an employee is deactivated
 | Failure | Handling |
 |---|---|
 | Session-creation job runs more than once | Unique constraint on `session (shift_id, date, type)` prevents duplicates |
-| Missing session | No auto-create; `POST /sessions` sets `scheduled`, `open`, or `closed` based on current time |
+| Missing session | No auto-create; `POST /sessions/` accepts dates from 7 days ago to 2 days ahead and creates `scheduled`, `open`, or missed `pending_review` (`opened_at`/`closed_at` empty, no absence job) |
 | Worker outage prevents session from opening | Session moves to `pending_review` with no automatic absences and is shown as missed (`opened_at` is empty) |
 | Worker stops during absence marking | The task is acknowledged only after it finishes, so it runs again. Inserts and the status change share one transaction, and existing records are never overwritten |
 | Two scans arrive together | The unique constraint on `record (employee_id, shift_id, date)` keeps one record |

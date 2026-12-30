@@ -17,6 +17,7 @@ from accounts.models import Employee, User
 from accounts.permissions import IsHR, PasswordChangeNotRequired
 from audit.services import log_audit
 from core.pagination import StandardPageNumberPagination
+from leaves.models import Leave
 from shifts.models import Shift, ShiftAssignment
 from shifts.permissions import IsShiftManager
 from shifts.services import managed_shifts_for
@@ -138,6 +139,9 @@ class SessionListCreateView(APIView):
         target_date = serializer.validated_data['date']
         session_type = serializer.validated_data['type']
         now = timezone.now()
+        today = org_date(now)
+        if target_date < today - timedelta(days=7) or target_date > today + timedelta(days=2):
+            raise ValidationError({'date': 'date must be between 7 days ago and 2 days ahead.'})
 
         try:
             with transaction.atomic():
@@ -177,12 +181,9 @@ class SessionListCreateView(APIView):
                     session_status = Session.Status.OPEN
                     opened_at = now
                 else:
-                    closed_at = now
-                    if session_type == Session.Type.IN:
-                        session_status = Session.Status.CLOSED
-                    else:
-                        session_status = Session.Status.PENDING_REVIEW
-                        pending_review_at = now
+                    # Whole window already passed: create as missed with no absence job.
+                    session_status = Session.Status.PENDING_REVIEW
+                    pending_review_at = now
 
                 session = Session.objects.create(
                     shift=shift,
@@ -203,9 +204,6 @@ class SessionListCreateView(APIView):
                     old_value=None,
                     new_value=session_snapshot(session),
                 )
-                if session_type == Session.Type.IN and session_status == Session.Status.CLOSED:
-                    sid = str(session.id)
-                    transaction.on_commit(lambda sid=sid: mark_check_in_absences.delay(sid))
         except IntegrityError:
             return Response(
                 {'detail': 'A session for this shift, date, and type already exists.'},
@@ -315,6 +313,11 @@ class SessionOpenView(APIView):
             if session.close_time <= now:
                 return Response(
                     {'detail': 'Cannot open a session whose close_time has already passed.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if now < session.opening_time - timedelta(minutes=60):
+                return Response(
+                    {'detail': 'Cannot open a session more than 60 minutes before opening_time.'},
                     status=status.HTTP_409_CONFLICT,
                 )
 
@@ -571,11 +574,25 @@ class SessionManualEntryView(APIView):
                     raise ValidationError({'occurred_at': 'check_out_at must be after check_in_at.'})
 
                 if record is None:
+                    on_leave = Leave.objects.filter(
+                        employee=employee,
+                        start_date__lte=session.date,
+                        end_date__gte=session.date,
+                    ).exists()
+                    check_in_missed = in_session is None or (
+                        in_session.opened_at is None and in_session.close_time <= now
+                    )
+                    if on_leave:
+                        new_status = Record.Status.ON_LEAVE
+                    elif check_in_missed:
+                        new_status = Record.Status.PRESENT
+                    else:
+                        new_status = Record.Status.ABSENT
                     record = Record.objects.create(
                         shift=shift,
                         date=session.date,
                         employee=employee,
-                        status=Record.Status.PRESENT,
+                        status=new_status,
                         check_out_at=occurred_at,
                     )
                     log_audit(

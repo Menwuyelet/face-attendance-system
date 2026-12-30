@@ -161,20 +161,31 @@ class SessionAndRecordAPITests(APITestCase):
         self.assertEqual(self.client.patch(reverse('records-detail', kwargs={'pk': record.pk}), {}, format='json').status_code, status.HTTP_403_FORBIDDEN)
 
     def test_create_session_status_by_time_notice_overlap_and_duplicate(self):
-        """Create scheduled/open/closed sessions, emit non-working-day notice, and reject duplicates/overlaps."""
+        """Create scheduled/open/missed sessions, enforce -7..+2 day bounds, emit notice, and reject conflicts."""
         self._auth_as(self.hr_user)
         url = reverse('sessions-list-create')
-        # Pick a Saturday (weekday 6) so shift_a's working_days [1..5] triggers a warning notice.
-        weekend = self.today + timedelta(days=1)
-        while weekend.isoweekday() != 6:
-            weekend += timedelta(days=1)
+        future_day = self.today + timedelta(days=2)
 
-        # Future window -> scheduled, with non-working-day notice.
+        # Date bounds: reject < 7 days ago and > 2 days ahead (400).
+        for bad_date in (self.today - timedelta(days=8), self.today + timedelta(days=3)):
+            with self.subTest(bad_date=bad_date):
+                res_bad = self.client.post(
+                    url,
+                    {
+                        'shift_id': str(self.shift_a.id),
+                        'date': bad_date.isoformat(),
+                        'type': 'in',
+                    },
+                    format='json',
+                )
+                self.assertEqual(res_bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Future window within +2 days -> scheduled.
         res_sched = self.client.post(
             url,
             {
                 'shift_id': str(self.shift_a.id),
-                'date': weekend.isoformat(),
+                'date': future_day.isoformat(),
                 'type': 'in',
                 'opening_time': (self.now + timedelta(hours=2)).isoformat(),
                 'close_time': (self.now + timedelta(hours=3)).isoformat(),
@@ -183,7 +194,6 @@ class SessionAndRecordAPITests(APITestCase):
         )
         self.assertEqual(res_sched.status_code, status.HTTP_201_CREATED)
         self.assertEqual(res_sched.data['status'], Session.Status.SCHEDULED)
-        self.assertTrue(res_sched.data['warnings'])
         self.assertTrue(Audit.objects.filter(action='session.created', entity_id=uuid.UUID(res_sched.data['id'])).exists())
 
         # Duplicate -> 409.
@@ -191,7 +201,7 @@ class SessionAndRecordAPITests(APITestCase):
             url,
             {
                 'shift_id': str(self.shift_a.id),
-                'date': weekend.isoformat(),
+                'date': future_day.isoformat(),
                 'type': 'in',
                 'opening_time': (self.now + timedelta(hours=5)).isoformat(),
                 'close_time': (self.now + timedelta(hours=6)).isoformat(),
@@ -205,7 +215,7 @@ class SessionAndRecordAPITests(APITestCase):
             url,
             {
                 'shift_id': str(self.shift_a.id),
-                'date': weekend.isoformat(),
+                'date': future_day.isoformat(),
                 'type': 'out',
                 'opening_time': (self.now + timedelta(hours=2, minutes=30)).isoformat(),
                 'close_time': (self.now + timedelta(hours=4)).isoformat(),
@@ -230,24 +240,48 @@ class SessionAndRecordAPITests(APITestCase):
         self.assertEqual(res_open.data['status'], Session.Status.OPEN)
         self.assertIsNotNone(res_open.data['opened_at'])
 
-        # Past window for IN -> closed, enqueues absence task on commit.
+        # Past window on a recent weekend (within 7 days ago) -> missed (pending_review, no absence job) + warning notice.
+        weekend = self.today - timedelta(days=1)
+        while weekend.isoweekday() != 6:
+            weekend -= timedelta(days=1)
         enqueued: list[str] = []
         with patch.object(mark_check_in_absences, 'delay', side_effect=lambda sid: enqueued.append(sid)):
             with self.captureOnCommitCallbacks(execute=True):
-                res_closed = self.client.post(
+                res_missed = self.client.post(
                     url,
                     {
                         'shift_id': str(self.shift_b.id),
-                        'date': (self.today - timedelta(days=1)).isoformat(),
+                        'date': weekend.isoformat(),
                         'type': 'in',
                         'opening_time': (self.now - timedelta(hours=2)).isoformat(),
                         'close_time': (self.now - timedelta(hours=1)).isoformat(),
                     },
                     format='json',
                 )
-        self.assertEqual(res_closed.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(res_closed.data['status'], Session.Status.CLOSED)
-        self.assertEqual(enqueued, [res_closed.data['id']])
+        self.assertEqual(res_missed.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_missed.data['status'], Session.Status.PENDING_REVIEW)
+        self.assertIsNone(res_missed.data['opened_at'])
+        self.assertIsNone(res_missed.data['closed_at'])
+        self.assertIsNotNone(res_missed.data['pending_review_at'])
+        self.assertTrue(res_missed.data['is_missed'])
+        self.assertTrue(res_missed.data['warnings'])
+        self.assertEqual(enqueued, [])
+
+        # Strict boundary: 7 days ago is accepted.
+        res_edge_past = self.client.post(
+            url,
+            {
+                'shift_id': str(self.shift_b.id),
+                'date': (self.today - timedelta(days=7)).isoformat(),
+                'type': 'out',
+                'opening_time': (self.now - timedelta(hours=10)).isoformat(),
+                'close_time': (self.now - timedelta(hours=9)).isoformat(),
+            },
+            format='json',
+        )
+        self.assertEqual(res_edge_past.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_edge_past.data['status'], Session.Status.PENDING_REVIEW)
+        self.assertIsNone(res_edge_past.data['closed_at'])
 
         # Strict UUID validation on shift_id.
         for bad_id in (None, 123, [str(self.shift_a.id)], 'not-a-uuid'):
@@ -302,13 +336,27 @@ class SessionAndRecordAPITests(APITestCase):
         )
         self.assertEqual(res.status_code, status.HTTP_200_OK)
 
-        # Manual open keeps planned times and stores opened_at.
-        res = self.client.post(open_url)
+        # Manual open > 60 minutes before planned opening_time -> 409.
+        self.assertEqual(self.client.post(open_url).status_code, status.HTTP_409_CONFLICT)
+
+        # Move opening_time within 60 minutes (exact 60-minute boundary allowed) and open manually.
+        within_window_open = self.now + timedelta(minutes=60)
+        within_window_close = self.now + timedelta(hours=2, minutes=15)
+        with patch('attendance.views.timezone.now', return_value=self.now):
+            res = self.client.patch(
+                detail_url,
+                {'opening_time': within_window_open.isoformat(), 'close_time': within_window_close.isoformat()},
+                format='json',
+            )
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+            # Manual open keeps planned times and stores opened_at.
+            res = self.client.post(open_url)
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         self.assertEqual(res.data['status'], Session.Status.OPEN)
         self.assertIsNotNone(res.data['opened_at'])
         s_in.refresh_from_db()
-        self.assertEqual(s_in.opening_time, new_open)
+        self.assertEqual(s_in.opening_time, within_window_open)
 
         # Open: reject editing opening_time or past close_time; allow extending close_time.
         self.assertEqual(
@@ -490,18 +538,18 @@ class SessionAndRecordAPITests(APITestCase):
             self.assertEqual(res_abs_out.data['record']['status'], Record.Status.ABSENT)
             self.assertTrue(res_abs_out.data['record']['is_incomplete'])
 
-            # No existing record on check-out -> created as present, is_incomplete=True.
+            # No existing record on check-out when check-in was opened -> created as absent, is_incomplete=True.
             res_no_in = self.client.post(
                 out_url,
                 {
                     'employee_id': str(emp_d.id),
                     'occurred_at': datetime(2027, 1, 4, 9, 45, 0, tzinfo=dt_timezone.utc).isoformat(),
-                    'reason': 'Check-in missed',
+                    'reason': 'No check-in recorded',
                 },
                 format='json',
             )
             self.assertEqual(res_no_in.status_code, status.HTTP_201_CREATED)
-            self.assertEqual(res_no_in.data['record']['status'], Record.Status.PRESENT)
+            self.assertEqual(res_no_in.data['record']['status'], Record.Status.ABSENT)
             self.assertTrue(res_no_in.data['record']['is_incomplete'])
 
             # Approved session blocks mgr (409) while HR can still enter (201) at 08:10:01 -> late.
@@ -588,6 +636,98 @@ class SessionAndRecordAPITests(APITestCase):
         self.assertEqual(detail.status_code, status.HTTP_200_OK)
         self.assertEqual(len(detail.data['records']), 4)
         self.assertEqual(len(detail.data['events']), 2)
+
+    def test_manual_checkout_without_record_leave_and_missed_checkin_rules(self):
+        """Create check-out-only records as on_leave, present (missed/missing check-in), or absent."""
+        base = datetime(2027, 1, 4, 17, 0, tzinfo=dt_timezone.utc)
+        shift_day = date(2027, 1, 4)
+
+        emp_leave = Employee.objects.create(name='Leave', last_name='User', department=self.ops)
+        emp_missed = Employee.objects.create(name='Missed', last_name='User', department=self.ops)
+        emp_missing = Employee.objects.create(name='NoIn', last_name='User', department=self.ops)
+        for emp in (emp_leave, emp_missed):
+            ShiftAssignment.objects.create(employee=emp, shift=self.shift_a, start_date=date(2027, 1, 1))
+        ShiftAssignment.objects.create(employee=emp_missing, shift=self.shift_b, start_date=date(2027, 1, 1))
+        Leave.objects.create(employee=emp_leave, start_date=shift_day, end_date=shift_day, reason='Sick leave')
+
+        # shift_a check-in was missed (opened_at empty and past close_time).
+        Session.objects.create(
+            shift=self.shift_a,
+            date=shift_day,
+            type=Session.Type.IN,
+            opening_time=datetime(2027, 1, 4, 7, 45, tzinfo=dt_timezone.utc),
+            close_time=datetime(2027, 1, 4, 8, 15, tzinfo=dt_timezone.utc),
+            opened_at=None,
+            pending_review_at=datetime(2027, 1, 4, 8, 16, tzinfo=dt_timezone.utc),
+            status=Session.Status.PENDING_REVIEW,
+        )
+        s_out_a = Session.objects.create(
+            shift=self.shift_a,
+            date=shift_day,
+            type=Session.Type.OUT,
+            opening_time=datetime(2027, 1, 4, 16, 0, tzinfo=dt_timezone.utc),
+            close_time=datetime(2027, 1, 4, 16, 30, tzinfo=dt_timezone.utc),
+            opened_at=datetime(2027, 1, 4, 16, 0, tzinfo=dt_timezone.utc),
+            closed_at=datetime(2027, 1, 4, 16, 30, tzinfo=dt_timezone.utc),
+            pending_review_at=datetime(2027, 1, 4, 16, 31, tzinfo=dt_timezone.utc),
+            status=Session.Status.PENDING_REVIEW,
+        )
+        # shift_b has NO check-in session at all.
+        s_out_b = Session.objects.create(
+            shift=self.shift_b,
+            date=shift_day,
+            type=Session.Type.OUT,
+            opening_time=datetime(2027, 1, 4, 16, 0, tzinfo=dt_timezone.utc),
+            close_time=datetime(2027, 1, 4, 16, 30, tzinfo=dt_timezone.utc),
+            opened_at=datetime(2027, 1, 4, 16, 0, tzinfo=dt_timezone.utc),
+            closed_at=datetime(2027, 1, 4, 16, 30, tzinfo=dt_timezone.utc),
+            pending_review_at=datetime(2027, 1, 4, 16, 31, tzinfo=dt_timezone.utc),
+            status=Session.Status.PENDING_REVIEW,
+        )
+
+        self._auth_as(self.hr_user)
+        with patch('attendance.views.timezone.now', return_value=base):
+            # Leave covers date -> on_leave.
+            res_leave = self.client.post(
+                reverse('sessions-manual-entries', kwargs={'pk': s_out_a.pk}),
+                {
+                    'employee_id': str(emp_leave.id),
+                    'occurred_at': datetime(2027, 1, 4, 16, 15, tzinfo=dt_timezone.utc).isoformat(),
+                    'reason': 'Stopped by office',
+                },
+                format='json',
+            )
+            self.assertEqual(res_leave.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(res_leave.data['record']['status'], Record.Status.ON_LEAVE)
+            self.assertTrue(res_leave.data['record']['is_incomplete'])
+
+            # Check-in missed -> present.
+            res_missed = self.client.post(
+                reverse('sessions-manual-entries', kwargs={'pk': s_out_a.pk}),
+                {
+                    'employee_id': str(emp_missed.id),
+                    'occurred_at': datetime(2027, 1, 4, 16, 15, tzinfo=dt_timezone.utc).isoformat(),
+                    'reason': 'Check-in missed',
+                },
+                format='json',
+            )
+            self.assertEqual(res_missed.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(res_missed.data['record']['status'], Record.Status.PRESENT)
+            self.assertTrue(res_missed.data['record']['is_incomplete'])
+
+            # Check-in session does not exist -> present.
+            res_missing = self.client.post(
+                reverse('sessions-manual-entries', kwargs={'pk': s_out_b.pk}),
+                {
+                    'employee_id': str(emp_missing.id),
+                    'occurred_at': datetime(2027, 1, 4, 16, 15, tzinfo=dt_timezone.utc).isoformat(),
+                    'reason': 'No check-in session',
+                },
+                format='json',
+            )
+            self.assertEqual(res_missing.status_code, status.HTTP_201_CREATED)
+            self.assertEqual(res_missing.data['record']['status'], Record.Status.PRESENT)
+            self.assertTrue(res_missing.data['record']['is_incomplete'])
 
 
 class SessionApproveFinalizeConcurrencyTests(TransactionTestCase):
