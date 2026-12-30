@@ -170,9 +170,13 @@ class AttendanceEvent(models.Model):
     )
     type = models.CharField(max_length=3, choices=Session.Type.choices)
     method = models.CharField(max_length=10, choices=Method.choices)
-    # TODO: Convert device_id to ForeignKey('devices.Device', on_delete=models.PROTECT)
-    # once the devices app and Device model exist.
-    device_id = models.UUIDField(null=True, blank=True)
+    device = models.ForeignKey(
+        'devices.Device',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='attendance_events',
+    )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
@@ -202,11 +206,11 @@ class AttendanceEvent(models.Model):
                         & Q(created_by__isnull=False)
                         & Q(reason__isnull=False)
                         & ~Q(reason='')
-                        & Q(device_id__isnull=True)
+                        & Q(device__isnull=True)
                     )
                     | (
                         Q(method='face')
-                        & Q(device_id__isnull=False)
+                        & Q(device__isnull=False)
                         & Q(created_by__isnull=True)
                         & Q(reason__isnull=True)
                     )

@@ -134,5 +134,5 @@ Not yet load tested. Extraction took about 333 ms on one CPU core, planned as 0.
 - There is no liveness detection, so a photo could fool face check-in.
 - One reference photo per employee may cause false rejections.
 - InsightFace's pretrained models are limited to non-commercial research.
-- The library currently uses the first detected face. It should use the largest.
+- The recognition library selects the largest detected face (by bounding-box area) in commit `6ebdb9f`.
 - A browser-stored device key can be copied by someone with access to the tablet.

@@ -103,6 +103,7 @@ INSTALLED_APPS = [
     'shifts',
     'leaves',
     'attendance',
+    'devices',
 ]
 
 MIDDLEWARE = [

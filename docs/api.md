@@ -10,7 +10,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 - Request and response bodies are JSON unless stated otherwise. Image uploads use `multipart/form-data`.
 - Users authenticate with `Authorization: Bearer <access token>`.
 - Devices authenticate with `Authorization: Device <key>`.
-- Paginated list endpoints (`/users/`, `/departments/`, `/employees/`, `/shifts/`, `/employees/{id}/shift-assignments/`, `/shifts/{id}/substitutions/`, `/leaves/`, `/sessions/`, `/records/`) use page-number pagination (`?page=1&page_size=50`; default `50`, max `100`) and return `{ count, next, previous, results }`.
+- Paginated list endpoints (`/users/`, `/departments/`, `/employees/`, `/shifts/`, `/employees/{id}/shift-assignments/`, `/shifts/{id}/substitutions/`, `/leaves/`, `/sessions/`, `/records/`, `/devices/`) use page-number pagination (`?page=1&page_size=50`; default `50`, max `100`) and return `{ count, next, previous, results }`.
 
 ## 2. Roles and access
 
@@ -88,8 +88,8 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET, POST `/devices/` | admin | List, or register. The key is returned once |
-| POST `/devices/{id}/revoke/` | admin | Revoke the key |
+| GET, POST `/devices/` | admin | List (paginated; filters: `department`, `active`), or register (`name`, `department_id` UUID string; case-insensitive unique name per department, duplicate returns `409`). Returns `id`, `name`, `department_id`, `department_name`, `active`, `revoked_at`, plus plaintext `key` on `POST` only (stored as SHA-256 hash, never logged or audited) |
+| POST `/devices/{id}/revoke/` | admin | Revoke the key (`active=false`, `revoked_at` set; already revoked returns `409`; audited without key or hash) |
 | POST `/scans/` | device | Submit a face capture |
 
 ### 4.5 Sessions and records

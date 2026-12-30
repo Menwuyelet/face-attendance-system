@@ -150,9 +150,9 @@ Table record {
 Table device {
   id uuid [pk]
   department_id uuid [not null, ref: > department.id]
-  name varchar [not null]
-  key_hash varchar [not null, unique]
-  active boolean [not null, default: true]
+  name varchar [not null, note: 'Case-insensitive unique per department (device_department_name_ci_unique)']
+  key_hash varchar [not null, unique, note: 'SHA-256 hex digest of device key']
+  active boolean [not null, default: true, note: 'True iff revoked_at is null']
   revoked_at timestamptz [note: 'Nullable']
 }
 

@@ -202,7 +202,8 @@ Refresh-token revocation uses Django Simple JWT's `token_blacklist` tables in Po
 
 ## Constraints
 
-- Unique: `user.email` (case-insensitive via `user_email_ci_unique`), `user.employee_id` (when set), `department.name` (case-insensitive via `department_name_ci_unique`), `shift (department_id, name)` (case-insensitive via `shift_department_name_ci_unique`), `device.key_hash`, `biometrics.employee_id`, `session (shift_id, date, type)`, `record (employee_id, shift_id, date)`
+- Unique: `user.email` (case-insensitive via `user_email_ci_unique`), `user.employee_id` (when set), `department.name` (case-insensitive via `department_name_ci_unique`), `shift (department_id, name)` (case-insensitive via `shift_department_name_ci_unique`), `device (department_id, name)` (case-insensitive via `device_department_name_ci_unique`), `device.key_hash`, `biometrics.employee_id`, `session (shift_id, date, type)`, `record (employee_id, shift_id, date)`
+- `device.active = true` iff `device.revoked_at IS NULL`.
 - `session.close_time > session.opening_time`.
 - `shift.start_time != shift.end_time` (night shifts have `end_time < start_time`).
 - A shift's `in` and `out` sessions must not overlap within a shift cycle or across consecutive working days (settings or edits that would cause overlap are rejected).

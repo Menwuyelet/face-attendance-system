@@ -5,13 +5,14 @@ from datetime import date, datetime, time, timedelta, timezone as dt_timezone
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from accounts.models import Department, Employee
 from attendance.models import AttendanceEvent, Record, Session
 from attendance.services import calculate_session_windows
+from devices.models import Device, generate_device_key, hash_device_key
 from shifts.models import Shift
 
 User = get_user_model()
@@ -158,7 +159,12 @@ class AttendanceModelTests(TestCase):
                 )
 
     def test_attendance_event_constraints_and_append_only(self):
-        """Enforce method field rules, matching session.type, and append-only save/delete."""
+        """Enforce method field rules, matching session.type, device FK, and append-only save/delete."""
+        device = Device.objects.create(
+            department=self.dept,
+            name='Gate Tablet 1',
+            key_hash=hash_device_key(generate_device_key()),
+        )
         event = AttendanceEvent.objects.create(
             session=self.in_session,
             employee=self.employee,
@@ -175,16 +181,30 @@ class AttendanceModelTests(TestCase):
         with self.assertRaises(ValidationError):
             event.delete()
 
-        # Face event works with device_id and no created_by/reason.
+        # Face event works with a real Device FK and no created_by/reason.
         AttendanceEvent.objects.create(
             session=self.in_session,
             employee=self.employee,
             type=Session.Type.IN,
             method=AttendanceEvent.Method.FACE,
-            device_id=uuid.uuid4(),
+            device=device,
             occurred_at=self.now,
             received_at=self.now,
         )
+
+        # Non-existent device UUID is rejected by the FK constraint (deferred until commit).
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                AttendanceEvent.objects.create(
+                    session=self.in_session,
+                    employee=self.employee,
+                    type=Session.Type.IN,
+                    method=AttendanceEvent.Method.FACE,
+                    device_id=uuid.uuid4(),
+                    occurred_at=self.now,
+                    received_at=self.now,
+                )
+                connection.check_constraints()
 
         # Type mismatch rejected.
         with self.assertRaises(ValidationError):
@@ -193,12 +213,12 @@ class AttendanceModelTests(TestCase):
                 employee=self.employee,
                 type=Session.Type.OUT,
                 method=AttendanceEvent.Method.FACE,
-                device_id=uuid.uuid4(),
+                device=device,
                 occurred_at=self.now,
                 received_at=self.now,
             )
 
-        # Manual event with device_id rejected by DB constraint.
+        # Manual event with device FK rejected by DB constraint.
         with self.assertRaises(IntegrityError):
             with transaction.atomic():
                 AttendanceEvent.objects.bulk_create([
@@ -207,7 +227,7 @@ class AttendanceModelTests(TestCase):
                         employee=self.employee,
                         type=Session.Type.IN,
                         method=AttendanceEvent.Method.MANUAL,
-                        device_id=uuid.uuid4(),
+                        device=device,
                         created_by=self.manager,
                         occurred_at=self.now,
                         received_at=self.now,

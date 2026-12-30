@@ -9,8 +9,11 @@ from rest_framework.test import APIRequestFactory
 
 from accounts.models import User
 from accounts.permissions import IsHR, IsSystemAdmin, PasswordChangeNotRequired
+from devices.permissions import IsAuthenticatedDevice
 
 OPEN_ROUTES = {'auth-login', 'auth-refresh', 'auth-logout', 'auth-change-password'}
+# Device-only endpoints use DeviceAuthentication + IsAuthenticatedDevice instead of user auth.
+DEVICE_ROUTES: set[str] = set()
 
 
 def api_routes(patterns, prefix=''):
@@ -25,10 +28,10 @@ def api_routes(patterns, prefix=''):
 
 
 class PasswordBlockCoverageTest(SimpleTestCase):
-    """Verify non-exempt API view methods enforce PasswordChangeNotRequired."""
+    """Verify non-exempt API view methods enforce PasswordChangeNotRequired or IsAuthenticatedDevice."""
 
     def test_every_api_view_enforces_password_change(self):
-        """Assert get_permissions() returns PasswordChangeNotRequired for each protected method."""
+        """Assert protected user views require PasswordChangeNotRequired and device views require IsAuthenticatedDevice."""
         for p in api_routes(get_resolver().url_patterns):
             if p.name in OPEN_ROUTES:
                 continue
@@ -40,10 +43,16 @@ class PasswordBlockCoverageTest(SimpleTestCase):
                     view = view_class()
                     view.request = SimpleNamespace(method=method.upper())
                     perms = view.get_permissions()
-                    self.assertTrue(
-                        any(isinstance(perm, PasswordChangeNotRequired) for perm in perms),
-                        f'{p.name} ({method.upper()}) is missing PasswordChangeNotRequired',
-                    )
+                    if p.name in DEVICE_ROUTES:
+                        self.assertTrue(
+                            any(isinstance(perm, IsAuthenticatedDevice) for perm in perms),
+                            f'{p.name} ({method.upper()}) is missing IsAuthenticatedDevice',
+                        )
+                    else:
+                        self.assertTrue(
+                            any(isinstance(perm, PasswordChangeNotRequired) for perm in perms),
+                            f'{p.name} ({method.upper()}) is missing PasswordChangeNotRequired',
+                        )
 
 
 class RolePermissionsTest(TestCase):
