@@ -8,12 +8,16 @@ from django.db import transaction
 from django.db.models import BooleanField, Case, Exists, OuterRef, Q, QuerySet, Value, When
 from django.utils import timezone
 
-from accounts.models import User
+from accounts.models import Employee, User
 from audit.services import log_audit
 from leaves.models import Leave
 from shifts.models import ManagerSubstitution, Shift, ShiftAssignment
 
 from .models import Record, Session
+
+
+class LeaveSessionLockedError(Exception):
+    """Raised when a shift manager edits leave affecting an approved or finalized check-in session."""
 
 
 def org_date(moment: datetime) -> date:
@@ -42,6 +46,145 @@ def calculate_session_windows(
     out_open = end_local.astimezone(dt_timezone.utc) + timedelta(minutes=shift.check_out_opens_after)
     out_close = out_open + timedelta(minutes=shift.session_duration)
     return (in_open, in_close), (out_open, out_close)
+
+
+def is_check_in_session_missed(in_session: Session | None, now: datetime) -> bool:
+    """Return True when the check-in session does not exist or never opened before close_time."""
+    return in_session is None or (in_session.opened_at is None and in_session.close_time <= now)
+
+
+def _subtract_date_range(
+    source: tuple[date, date],
+    excluded: tuple[date, date] | None,
+) -> list[tuple[date, date]]:
+    """Return inclusive date sub-ranges in source that are not covered by excluded."""
+    a_start, a_end = source
+    if excluded is None:
+        return [(a_start, a_end)]
+    b_start, b_end = excluded
+    if b_end < a_start or b_start > a_end:
+        return [(a_start, a_end)]
+
+    parts: list[tuple[date, date]] = []
+    if a_start < b_start:
+        parts.append((a_start, b_start - timedelta(days=1)))
+    if b_end < a_end:
+        parts.append((b_end + timedelta(days=1), a_end))
+    return parts
+
+
+def _date_in_ranges(value: date, ranges: list[tuple[date, date]]) -> bool:
+    """Return True if value falls within any inclusive (start, end) tuple in ranges."""
+    return any(start <= value <= end for start, end in ranges)
+
+
+def _ranges_q(field_name: str, ranges: list[tuple[date, date]]) -> Q:
+    """Build an OR Q filter matching field_name inside any inclusive date range."""
+    query = Q()
+    for start, end in ranges:
+        query |= Q(**{f'{field_name}__gte': start, f'{field_name}__lte': end})
+    return query
+
+
+def sync_attendance_records_for_leave(
+    *,
+    employee: Employee,
+    old_range: tuple[date, date] | None,
+    new_range: tuple[date, date] | None,
+    actor: User,
+    reason: str,
+    now: datetime | None = None,
+) -> None:
+    """Reconcile attendance records for added/removed leave dates inside an open transaction.
+
+    Callers must already hold SELECT ... FOR UPDATE on employee. Locks affected
+    check-in Session rows and Record rows in ascending id order (matching global
+    lock order employee -> user -> shift -> session -> record).
+
+    - Rejects shift managers (LeaveSessionLockedError) if any added or removed date
+      has an approved or finalized_unreviewed check-in session. Reason-only edits
+      (empty symmetric difference) are allowed.
+    - Newly covered dates switch only absent -> on_leave.
+    - Removed dates switch only on_leave -> present (when check_out_at is set and
+      the day's check-in session was missed/missing) or absent, keeping check_out_at.
+    - present and late records are never modified.
+    """
+    added_ranges = [] if new_range is None else _subtract_date_range(new_range, old_range)
+    removed_ranges = [] if old_range is None else _subtract_date_range(old_range, new_range)
+    all_changed_ranges = added_ranges + removed_ranges
+    if not all_changed_ranges:
+        return
+
+    current = now or timezone.now()
+
+    session_filter = Q()
+    for assignment in ShiftAssignment.objects.filter(employee=employee):
+        for r_start, r_end in all_changed_ranges:
+            ov_start = max(r_start, assignment.start_date)
+            ov_end = min(r_end, assignment.end_date) if assignment.end_date is not None else r_end
+            if ov_start <= ov_end:
+                session_filter |= Q(shift_id=assignment.shift_id, date__gte=ov_start, date__lte=ov_end)
+
+    existing_record_pairs = list(
+        Record.objects.filter(employee=employee)
+        .filter(_ranges_q('date', all_changed_ranges))
+        .values_list('shift_id', 'date')
+    )
+    for shift_id, rec_date in existing_record_pairs:
+        session_filter |= Q(shift_id=shift_id, date=rec_date)
+
+    locked_in_sessions: list[Session] = []
+    if session_filter:
+        locked_in_sessions = list(
+            Session.objects.select_for_update()
+            .filter(type=Session.Type.IN)
+            .filter(session_filter)
+            .order_by('id')
+        )
+
+    if actor.role == User.Role.SHIFT_MANAGER:
+        if any(
+            s.status in (Session.Status.APPROVED, Session.Status.FINALIZED_UNREVIEWED)
+            for s in locked_in_sessions
+        ):
+            raise LeaveSessionLockedError(
+                'Shift managers cannot change leave after the check-in session is approved or finalized.'
+            )
+
+    in_sessions_by_key = {(s.shift_id, s.date): s for s in locked_in_sessions}
+
+    locked_records = list(
+        Record.objects.select_for_update()
+        .filter(employee=employee)
+        .filter(_ranges_q('date', all_changed_ranges))
+        .order_by('id')
+    )
+    for record in locked_records:
+        new_status = None
+        if _date_in_ranges(record.date, added_ranges):
+            if record.status == Record.Status.ABSENT:
+                new_status = Record.Status.ON_LEAVE
+        elif _date_in_ranges(record.date, removed_ranges):
+            if record.status == Record.Status.ON_LEAVE:
+                in_session = in_sessions_by_key.get((record.shift_id, record.date))
+                if record.check_out_at is not None and is_check_in_session_missed(in_session, current):
+                    new_status = Record.Status.PRESENT
+                else:
+                    new_status = Record.Status.ABSENT
+
+        if new_status is not None and new_status != record.status:
+            old_value = _record_snapshot(record)
+            record.status = new_status
+            record.save(update_fields=['status'])
+            log_audit(
+                actor=actor,
+                action='record.updated',
+                entity_type='record',
+                entity_id=record.id,
+                old_value=old_value,
+                new_value=_record_snapshot(record),
+                reason=reason,
+            )
 
 
 def calculate_check_in_status(shift: Shift, shift_date: date, occurred_at: datetime) -> str:
@@ -317,75 +460,102 @@ def mark_session_missed(session_id, now: datetime | None = None) -> bool:
 def process_check_in_absences(session_id, now: datetime | None = None) -> int:
     """Create absent/on_leave records for missing expected employees and send session to review.
 
-    Locks the session row, verifies it is a closed check-in session, skips employees
-    deactivated on or before session.date, never overwrites existing records, and
-    transitions the session to pending_review in the same transaction.
+    Follows global lock order employee (sorted by id) -> session before reading
+    leave or writing records. Retries if a new assignment appears between peek
+    and lock, skips employees deactivated on or before session.date, never
+    overwrites existing records, and transitions to pending_review atomically.
     """
     current = now or timezone.now()
     created_count = 0
 
-    with transaction.atomic():
-        session = Session.objects.select_for_update().filter(pk=session_id).first()
-        if (
-            session is None
-            or session.type != Session.Type.IN
-            or session.status != Session.Status.CLOSED
-        ):
+    while True:
+        peek = (
+            Session.objects.filter(pk=session_id)
+            .only('id', 'shift_id', 'date', 'type', 'status')
+            .first()
+        )
+        if peek is None or peek.type != Session.Type.IN or peek.status != Session.Status.CLOSED:
             return 0
 
-        assignments = (
-            ShiftAssignment.objects.select_related('employee')
-            .filter(shift_id=session.shift_id, start_date__lte=session.date)
-            .filter(Q(end_date__isnull=True) | Q(end_date__gte=session.date))
-        )
-        expected_employee_ids = [
-            assignment.employee_id
-            for assignment in assignments
-            if assignment.employee.deactivated_at is None
-            or org_date(assignment.employee.deactivated_at) > session.date
-        ]
-
-        on_leave_ids = set(
-            Leave.objects.filter(
-                employee_id__in=expected_employee_ids,
-                start_date__lte=session.date,
-                end_date__gte=session.date,
-            ).values_list('employee_id', flat=True)
+        candidate_employee_ids = sorted(
+            ShiftAssignment.objects.filter(shift_id=peek.shift_id, start_date__lte=peek.date)
+            .filter(Q(end_date__isnull=True) | Q(end_date__gte=peek.date))
+            .values_list('employee_id', flat=True)
+            .distinct()
         )
 
-        for emp_id in expected_employee_ids:
-            rec_status = Record.Status.ON_LEAVE if emp_id in on_leave_ids else Record.Status.ABSENT
-            record, created = Record.objects.get_or_create(
-                employee_id=emp_id,
-                shift_id=session.shift_id,
-                date=session.date,
-                defaults={'status': rec_status},
+        with transaction.atomic():
+            # Lock order: employee (ascending id) -> session.
+            locked_employees = {
+                emp.id: emp
+                for emp in Employee.objects.select_for_update()
+                .filter(id__in=candidate_employee_ids)
+                .order_by('id')
+            }
+            session = Session.objects.select_for_update().filter(pk=session_id).first()
+            if (
+                session is None
+                or session.type != Session.Type.IN
+                or session.status != Session.Status.CLOSED
+            ):
+                return 0
+
+            current_employee_ids = sorted(
+                ShiftAssignment.objects.filter(shift_id=session.shift_id, start_date__lte=session.date)
+                .filter(Q(end_date__isnull=True) | Q(end_date__gte=session.date))
+                .values_list('employee_id', flat=True)
+                .distinct()
             )
-            if created:
-                created_count += 1
-                _log_worker_audit(
-                    action='record.created',
-                    entity_type='record',
-                    entity_id=record.id,
-                    old_value=None,
-                    new_value=_record_snapshot(record),
-                    detail=f'auto-marked {rec_status} on check-in close',
+            if set(current_employee_ids) - set(locked_employees.keys()):
+                continue
+
+            expected_employee_ids = [
+                emp_id
+                for emp_id in current_employee_ids
+                if locked_employees[emp_id].deactivated_at is None
+                or org_date(locked_employees[emp_id].deactivated_at) > session.date
+            ]
+
+            on_leave_ids = set(
+                Leave.objects.filter(
+                    employee_id__in=expected_employee_ids,
+                    start_date__lte=session.date,
+                    end_date__gte=session.date,
+                ).values_list('employee_id', flat=True)
+            )
+
+            for emp_id in expected_employee_ids:
+                rec_status = Record.Status.ON_LEAVE if emp_id in on_leave_ids else Record.Status.ABSENT
+                record, created = Record.objects.get_or_create(
+                    employee_id=emp_id,
+                    shift_id=session.shift_id,
+                    date=session.date,
+                    defaults={'status': rec_status},
                 )
+                if created:
+                    created_count += 1
+                    _log_worker_audit(
+                        action='record.created',
+                        entity_type='record',
+                        entity_id=record.id,
+                        old_value=None,
+                        new_value=_record_snapshot(record),
+                        detail=f'auto-marked {rec_status} on check-in close',
+                    )
 
-        old_value = _session_snapshot(session)
-        session.status = Session.Status.PENDING_REVIEW
-        session.pending_review_at = current
-        session.save(update_fields=['status', 'pending_review_at'])
-        _log_worker_audit(
-            action='session.pending_review',
-            entity_type='session',
-            entity_id=session.id,
-            old_value=old_value,
-            new_value=_session_snapshot(session),
-            detail=f'absence processing completed ({created_count} records created)',
-        )
-
-    return created_count
+            old_value = _session_snapshot(session)
+            session.status = Session.Status.PENDING_REVIEW
+            session.pending_review_at = current
+            session.save(update_fields=['status', 'pending_review_at'])
+            _log_worker_audit(
+                action='session.pending_review',
+                entity_type='session',
+                entity_id=session.id,
+                old_value=old_value,
+                new_value=_session_snapshot(session),
+                detail=f'absence processing completed ({created_count} records created)',
+            )
+            return created_count
 
 
 def finalize_session(session_id, now: datetime | None = None) -> bool:

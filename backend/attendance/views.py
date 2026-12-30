@@ -39,6 +39,7 @@ from .services import (
     event_snapshot,
     filter_records_for_manager,
     filter_sessions_for_manager,
+    is_check_in_session_missed,
     org_date,
     record_snapshot,
     session_overlaps_sibling,
@@ -579,12 +580,9 @@ class SessionManualEntryView(APIView):
                         start_date__lte=session.date,
                         end_date__gte=session.date,
                     ).exists()
-                    check_in_missed = in_session is None or (
-                        in_session.opened_at is None and in_session.close_time <= now
-                    )
                     if on_leave:
                         new_status = Record.Status.ON_LEAVE
-                    elif check_in_missed:
+                    elif is_check_in_session_missed(in_session, now):
                         new_status = Record.Status.PRESENT
                     else:
                         new_status = Record.Status.ABSENT

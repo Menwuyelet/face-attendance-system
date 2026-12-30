@@ -13,6 +13,7 @@ from rest_framework.views import APIView
 
 from accounts.models import Employee, User
 from accounts.permissions import IsHR, PasswordChangeNotRequired
+from attendance.services import LeaveSessionLockedError, sync_attendance_records_for_leave
 from audit.services import log_audit
 from core.pagination import StandardPageNumberPagination
 from shifts.permissions import IsShiftManager
@@ -67,16 +68,6 @@ def _is_employee_in_manager_scope(user: User, employee_id: uuid.UUID, today: dat
         shift__in=managed_shifts,
         employee_id=employee_id,
     ).exists()
-
-
-def _sync_attendance_records_for_leave(employee: Employee, old_range, new_range, actor: User) -> None:
-    """Placeholder for reconciling attendance records in the same transaction as leave changes.
-
-    TODO: Once Session and Record exist, switch 'absent' <-> 'on_leave' for affected
-    dates (audited, leaving 'present'/'late' flagged as conflict) and reject shift
-    manager edits on days whose check-in session is approved or finalized_unreviewed.
-    """
-    _ = (employee, old_range, new_range, actor)
 
 
 class LeaveListCreateView(APIView):
@@ -161,11 +152,12 @@ class LeaveListCreateView(APIView):
                     end_date=serializer.validated_data['end_date'],
                     reason=serializer.validated_data['reason'],
                 )
-                _sync_attendance_records_for_leave(
-                    employee,
-                    None,
-                    (leave.start_date, leave.end_date),
-                    request.user,
+                sync_attendance_records_for_leave(
+                    employee=employee,
+                    old_range=None,
+                    new_range=(leave.start_date, leave.end_date),
+                    actor=request.user,
+                    reason=leave.reason,
                 )
                 log_audit(
                     actor=request.user,
@@ -176,6 +168,8 @@ class LeaveListCreateView(APIView):
                     new_value=_leave_audit_snapshot(leave),
                     reason=leave.reason,
                 )
+        except LeaveSessionLockedError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
         except IntegrityError as exc:
             if is_exclusion_violation(exc):
                 return Response(
@@ -226,11 +220,12 @@ class LeaveDetailView(APIView):
                     if field in serializer.validated_data:
                         setattr(leave, field, serializer.validated_data[field])
                 leave.save(update_fields=['start_date', 'end_date', 'reason'])
-                _sync_attendance_records_for_leave(
-                    employee,
-                    old_range,
-                    (leave.start_date, leave.end_date),
-                    request.user,
+                sync_attendance_records_for_leave(
+                    employee=employee,
+                    old_range=old_range,
+                    new_range=(leave.start_date, leave.end_date),
+                    actor=request.user,
+                    reason=leave.reason,
                 )
                 log_audit(
                     actor=request.user,
@@ -241,6 +236,8 @@ class LeaveDetailView(APIView):
                     new_value=_leave_audit_snapshot(leave),
                     reason=leave.reason,
                 )
+        except LeaveSessionLockedError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
         except IntegrityError as exc:
             if is_exclusion_violation(exc):
                 return Response(
@@ -267,38 +264,47 @@ class LeaveDetailView(APIView):
             raise ValidationError({'reason': 'Must be a string.'})
         audit_reason = raw_reason.strip() if isinstance(raw_reason, str) else ''
 
-        with transaction.atomic():
-            # Lock order: employee -> leave.
-            employee = get_object_or_404(Employee.objects.select_for_update(), pk=peek.employee_id)
-            leave = get_object_or_404(Leave.objects.select_for_update(), pk=pk)
-            if request.user.role == User.Role.SHIFT_MANAGER:
-                if not _is_employee_in_manager_scope(request.user, employee.pk, today):
-                    return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
-                if request.user.employee_id == employee.pk:
-                    raise PermissionDenied('Shift managers cannot manage their own leave.')
-            if employee.deactivated_at is not None:
-                return Response(
-                    {'detail': 'Cannot delete leave for a deactivated employee.'},
-                    status=status.HTTP_409_CONFLICT,
-                )
-            if leave.start_date < today and not audit_reason:
-                raise ValidationError(
-                    {'reason': 'reason is required when deleting leave covering past dates.'}
-                )
+        try:
+            with transaction.atomic():
+                # Lock order: employee -> leave -> session -> record.
+                employee = get_object_or_404(Employee.objects.select_for_update(), pk=peek.employee_id)
+                leave = get_object_or_404(Leave.objects.select_for_update(), pk=pk)
+                if request.user.role == User.Role.SHIFT_MANAGER:
+                    if not _is_employee_in_manager_scope(request.user, employee.pk, today):
+                        return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
+                    if request.user.employee_id == employee.pk:
+                        raise PermissionDenied('Shift managers cannot manage their own leave.')
+                if employee.deactivated_at is not None:
+                    return Response(
+                        {'detail': 'Cannot delete leave for a deactivated employee.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if leave.start_date < today and not audit_reason:
+                    raise ValidationError(
+                        {'reason': 'reason is required when deleting leave covering past dates.'}
+                    )
 
-            old_range = (leave.start_date, leave.end_date)
-            old_snapshot = _leave_audit_snapshot(leave)
-            leave_id = leave.id
-            leave.delete()
-            _sync_attendance_records_for_leave(employee, old_range, None, request.user)
-            log_audit(
-                actor=request.user,
-                action='leave.deleted',
-                entity_type='leave',
-                entity_id=leave_id,
-                old_value=old_snapshot,
-                new_value=None,
-                reason=audit_reason or None,
-            )
+                old_range = (leave.start_date, leave.end_date)
+                old_snapshot = _leave_audit_snapshot(leave)
+                sync_attendance_records_for_leave(
+                    employee=employee,
+                    old_range=old_range,
+                    new_range=None,
+                    actor=request.user,
+                    reason=audit_reason or 'leave deleted',
+                )
+                leave_id = leave.id
+                leave.delete()
+                log_audit(
+                    actor=request.user,
+                    action='leave.deleted',
+                    entity_type='leave',
+                    entity_id=leave_id,
+                    old_value=old_snapshot,
+                    new_value=None,
+                    reason=audit_reason or None,
+                )
+        except LeaveSessionLockedError as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
 
         return Response(status=status.HTTP_204_NO_CONTENT)
