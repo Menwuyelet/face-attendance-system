@@ -1,6 +1,6 @@
 # Attendance tracking system: architecture
 
-Version 1.0 · 26 December 2026
+Version 1.0 · 30 December 2026
 
 Related documents: [PRD](prd.md) · [Data model](data-model.md) · [API](api.md) · [Decisions](decisions.md) · [Schema (DBML)](schema.dbml)
 
@@ -99,11 +99,10 @@ Each session is reviewed separately as a whole by its manager (`hr` cannot appro
 
 | Job | Trigger |
 |---|---|
-| Create next day's check-in and check-out sessions as `scheduled` (idempotent; no duplicates on rerun) | Daily schedule |
-| Move sessions to `open` and `closed` | `opening_time` / `close_time` (sets `opened_at` / `closed_at`; `mgr` or `hr` may edit times while `scheduled`, or `close_time` while `open`—no past times, no overlap—or act manually; edits audited) |
-| Mark absent and on leave | Check-in session closes (never overwrites existing records; skipped for deactivated employees from `deactivated_at` date; sets `pending_review_at`) |
-| Send check-out session for review (incomplete is derived: exactly one of `check_in_at` and `check_out_at` is set) | Check-out session closes (sets `pending_review_at`) |
-| Finalize unreviewed sessions | 48 hours after `pending_review_at` (per session) |
+| Create missing upcoming check-in and check-out sessions for today and the next 2 days as `scheduled` (in `ORG_TIME_ZONE`, stored in UTC; skips windows whose `opening_time` has passed; idempotent) | Hourly schedule |
+| Tick sessions: move due sessions to `open`/`closed`, send never-opened past-due sessions to `pending_review` with no absences, send closing check-out sessions to `pending_review`, and re-queue check-in sessions stuck in `closed` | Every minute |
+| Mark absent and on leave | Queued on commit when a check-in session closes (never overwrites existing records; skipped for employees deactivated on or before `session.date`; sets `pending_review_at` in the same transaction) |
+| Finalize unreviewed sessions | Hourly, 48 hours after `pending_review_at` (per session) |
 
 Biometric data is deleted immediately by the API when an employee is deactivated (`deactivated_at` set, active assignment ended that day, existing records kept, no new absences from that date), and consent withdrawal deletes biometrics and clears `consent_date` (audited). Refresh-token revocation uses Simple JWT `token_blacklist` in PostgreSQL; one-time passwords do not expire in version 1, and admins can unarchive users (the email stays reserved while archived). Leave changes only switch `absent` and `on_leave` in the same transaction (audited), leaving `present`/`late` flagged as a conflict; after the check-in session is `approved` or `finalized_unreviewed`, only `hr` can change leave. A manual check-in after absence marking updates the record from `absent` to `present` or `late` using `occurred_at` (audited; manual entry timestamps cannot be in the future, must be within 24 hours after check-in opens, and check-out must be after check-in). Employees can only join shifts in their own department.
 

@@ -14,6 +14,7 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
+from celery.schedules import crontab
 from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -101,6 +102,7 @@ INSTALLED_APPS = [
     'audit',
     'shifts',
     'leaves',
+    'attendance',
 ]
 
 MIDDLEWARE = [
@@ -155,6 +157,29 @@ CACHES = {
         'BACKEND': 'django.core.cache.backends.redis.RedisCache',
         'LOCATION': _get_env('REDIS_URL', 'redis://localhost:6379/0'),
     }
+}
+
+# Celery (broker defaults to REDIS_URL; task results are ignored because PostgreSQL is source of truth).
+CELERY_BROKER_URL = _get_env('CELERY_BROKER_URL', CACHES['default']['LOCATION'])
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_TASK_SERIALIZER = 'json'
+CELERY_ACCEPT_CONTENT = ['json']
+CELERY_TIMEZONE = 'UTC'
+CELERY_ENABLE_UTC = True
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+CELERY_BEAT_SCHEDULE = {
+    'create-upcoming-sessions': {
+        'task': 'attendance.tasks.create_upcoming_sessions',
+        'schedule': crontab(minute=0),
+    },
+    'tick-sessions': {
+        'task': 'attendance.tasks.tick_sessions',
+        'schedule': crontab(),
+    },
+    'finalize-unreviewed-sessions': {
+        'task': 'attendance.tasks.finalize_unreviewed_sessions',
+        'schedule': crontab(minute=5),
+    },
 }
 
 REST_FRAMEWORK = {

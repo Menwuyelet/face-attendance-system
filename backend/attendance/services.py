@@ -1,0 +1,346 @@
+"""Domain services for session scheduling, lifecycle transitions, and absence processing."""
+
+from datetime import date, datetime, timedelta, timezone as dt_timezone
+from zoneinfo import ZoneInfo
+
+from django.conf import settings
+from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+
+from audit.services import log_audit
+from leaves.models import Leave
+from shifts.models import Shift, ShiftAssignment
+
+from .models import Record, Session
+
+
+def org_date(moment: datetime) -> date:
+    """Return the calendar date of moment in the configured organization time zone."""
+    tz = ZoneInfo(settings.ORG_TIME_ZONE)
+    return moment.astimezone(tz).date()
+
+
+def calculate_session_windows(
+    shift: Shift,
+    shift_date: date,
+) -> tuple[tuple[datetime, datetime], tuple[datetime, datetime]]:
+    """Return ((in_open, in_close), (out_open, out_close)) in UTC for shift_date.
+
+    shift_date is always the day the shift starts in ORG_TIME_ZONE. Night shifts
+    (end_time < start_time) place check-out on shift_date + 1 day even if that
+    day is not listed in shift.working_days.
+    """
+    tz = ZoneInfo(settings.ORG_TIME_ZONE)
+    start_local = datetime.combine(shift_date, shift.start_time, tzinfo=tz)
+    end_date = shift_date + timedelta(days=1) if shift.end_time < shift.start_time else shift_date
+    end_local = datetime.combine(end_date, shift.end_time, tzinfo=tz)
+
+    in_open = start_local.astimezone(dt_timezone.utc) - timedelta(minutes=shift.check_in_opens_before)
+    in_close = in_open + timedelta(minutes=shift.session_duration)
+    out_open = end_local.astimezone(dt_timezone.utc) + timedelta(minutes=shift.check_out_opens_after)
+    out_close = out_open + timedelta(minutes=shift.session_duration)
+    return (in_open, in_close), (out_open, out_close)
+
+
+def _session_snapshot(session: Session) -> dict:
+    """Return a JSON-serializable snapshot of a session for audit logs."""
+    return {
+        'shift_id': str(session.shift_id),
+        'date': session.date.isoformat(),
+        'type': session.type,
+        'opening_time': session.opening_time.isoformat(),
+        'close_time': session.close_time.isoformat(),
+        'opened_at': session.opened_at.isoformat() if session.opened_at else None,
+        'closed_at': session.closed_at.isoformat() if session.closed_at else None,
+        'pending_review_at': session.pending_review_at.isoformat() if session.pending_review_at else None,
+        'approved_by_id': str(session.approved_by_id) if session.approved_by_id else None,
+        'approved_at': session.approved_at.isoformat() if session.approved_at else None,
+        'status': session.status,
+    }
+
+
+def _record_snapshot(record: Record) -> dict:
+    """Return a JSON-serializable snapshot of an attendance record for audit logs."""
+    return {
+        'shift_id': str(record.shift_id),
+        'date': record.date.isoformat(),
+        'employee_id': str(record.employee_id),
+        'status': record.status,
+        'check_in_at': record.check_in_at.isoformat() if record.check_in_at else None,
+        'check_out_at': record.check_out_at.isoformat() if record.check_out_at else None,
+    }
+
+
+def _log_worker_audit(
+    *,
+    action: str,
+    entity_type: str,
+    entity_id,
+    old_value: dict | None,
+    new_value: dict | None,
+    detail: str,
+) -> None:
+    """Write an audit entry performed by the background worker (actor=None, no human)."""
+    log_audit(
+        actor=None,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        old_value=old_value,
+        new_value=new_value,
+        reason=f'worker: {detail}',
+    )
+
+
+def create_sessions_for_window(now: datetime | None = None) -> int:
+    """Create missing upcoming scheduled sessions for today and the next 2 days.
+
+    Skips any session window whose opening_time has already passed. Idempotent:
+    rerunning creates no duplicates thanks to unique (shift, date, type).
+    """
+    current = now or timezone.now()
+    today = org_date(current)
+    target_dates = [today + timedelta(days=offset) for offset in range(3)]
+    created_count = 0
+
+    for shift in Shift.objects.all():
+        for target_date in target_dates:
+            if target_date.isoweekday() not in shift.working_days:
+                continue
+            (in_open, in_close), (out_open, out_close) = calculate_session_windows(shift, target_date)
+            for session_type, opening_time, close_time in (
+                (Session.Type.IN, in_open, in_close),
+                (Session.Type.OUT, out_open, out_close),
+            ):
+                if opening_time <= current:
+                    continue
+                with transaction.atomic():
+                    session, created = Session.objects.get_or_create(
+                        shift=shift,
+                        date=target_date,
+                        type=session_type,
+                        defaults={
+                            'opening_time': opening_time,
+                            'close_time': close_time,
+                            'status': Session.Status.SCHEDULED,
+                        },
+                    )
+                    if created:
+                        created_count += 1
+                        _log_worker_audit(
+                            action='session.created',
+                            entity_type='session',
+                            entity_id=session.id,
+                            old_value=None,
+                            new_value=_session_snapshot(session),
+                            detail='scheduled session created',
+                        )
+
+    return created_count
+
+
+def open_session(session_id, now: datetime | None = None) -> bool:
+    """Lock session and transition scheduled -> open if due and not yet past close_time."""
+    current = now or timezone.now()
+    with transaction.atomic():
+        session = Session.objects.select_for_update().filter(pk=session_id).first()
+        if (
+            session is None
+            or session.status != Session.Status.SCHEDULED
+            or session.opening_time > current
+            or session.close_time <= current
+        ):
+            return False
+
+        old_value = _session_snapshot(session)
+        session.status = Session.Status.OPEN
+        session.opened_at = current
+        session.save(update_fields=['status', 'opened_at'])
+        _log_worker_audit(
+            action='session.opened',
+            entity_type='session',
+            entity_id=session.id,
+            old_value=old_value,
+            new_value=_session_snapshot(session),
+            detail='session opened on schedule',
+        )
+    return True
+
+
+def close_session(session_id, now: datetime | None = None, *, enqueue_absences=None) -> bool:
+    """Lock session and close it if open and past close_time.
+
+    Check-in sessions move to closed and enqueue absence processing on commit.
+    Check-out sessions move directly to pending_review (incomplete is derived
+    on Record whenever check_in_at is set without check_out_at).
+    """
+    current = now or timezone.now()
+    with transaction.atomic():
+        session = Session.objects.select_for_update().filter(pk=session_id).first()
+        if (
+            session is None
+            or session.status != Session.Status.OPEN
+            or session.close_time > current
+        ):
+            return False
+
+        old_value = _session_snapshot(session)
+        session.closed_at = current
+        if session.type == Session.Type.IN:
+            session.status = Session.Status.CLOSED
+            session.save(update_fields=['status', 'closed_at'])
+            _log_worker_audit(
+                action='session.closed',
+                entity_type='session',
+                entity_id=session.id,
+                old_value=old_value,
+                new_value=_session_snapshot(session),
+                detail='check-in session closed on schedule',
+            )
+            if enqueue_absences is not None:
+                sid = str(session.id)
+                transaction.on_commit(lambda sid=sid: enqueue_absences(sid))
+        else:
+            session.status = Session.Status.PENDING_REVIEW
+            session.pending_review_at = current
+            session.save(update_fields=['status', 'closed_at', 'pending_review_at'])
+            _log_worker_audit(
+                action='session.pending_review',
+                entity_type='session',
+                entity_id=session.id,
+                old_value=old_value,
+                new_value=_session_snapshot(session),
+                detail='check-out session closed and sent for review',
+            )
+    return True
+
+
+def mark_session_missed(session_id, now: datetime | None = None) -> bool:
+    """Lock session and send a never-opened past-due session to pending_review without absences."""
+    current = now or timezone.now()
+    with transaction.atomic():
+        session = Session.objects.select_for_update().filter(pk=session_id).first()
+        if (
+            session is None
+            or session.status != Session.Status.SCHEDULED
+            or session.opened_at is not None
+            or session.close_time > current
+        ):
+            return False
+
+        old_value = _session_snapshot(session)
+        session.status = Session.Status.PENDING_REVIEW
+        session.pending_review_at = current
+        session.save(update_fields=['status', 'pending_review_at'])
+        _log_worker_audit(
+            action='session.missed',
+            entity_type='session',
+            entity_id=session.id,
+            old_value=old_value,
+            new_value=_session_snapshot(session),
+            detail='session missed without opening; no automatic absences created',
+        )
+    return True
+
+
+def process_check_in_absences(session_id, now: datetime | None = None) -> int:
+    """Create absent/on_leave records for missing expected employees and send session to review.
+
+    Locks the session row, verifies it is a closed check-in session, skips employees
+    deactivated on or before session.date, never overwrites existing records, and
+    transitions the session to pending_review in the same transaction.
+    """
+    current = now or timezone.now()
+    created_count = 0
+
+    with transaction.atomic():
+        session = Session.objects.select_for_update().filter(pk=session_id).first()
+        if (
+            session is None
+            or session.type != Session.Type.IN
+            or session.status != Session.Status.CLOSED
+        ):
+            return 0
+
+        assignments = (
+            ShiftAssignment.objects.select_related('employee')
+            .filter(shift_id=session.shift_id, start_date__lte=session.date)
+            .filter(Q(end_date__isnull=True) | Q(end_date__gte=session.date))
+        )
+        expected_employee_ids = [
+            assignment.employee_id
+            for assignment in assignments
+            if assignment.employee.deactivated_at is None
+            or org_date(assignment.employee.deactivated_at) > session.date
+        ]
+
+        on_leave_ids = set(
+            Leave.objects.filter(
+                employee_id__in=expected_employee_ids,
+                start_date__lte=session.date,
+                end_date__gte=session.date,
+            ).values_list('employee_id', flat=True)
+        )
+
+        for emp_id in expected_employee_ids:
+            rec_status = Record.Status.ON_LEAVE if emp_id in on_leave_ids else Record.Status.ABSENT
+            record, created = Record.objects.get_or_create(
+                employee_id=emp_id,
+                shift_id=session.shift_id,
+                date=session.date,
+                defaults={'status': rec_status},
+            )
+            if created:
+                created_count += 1
+                _log_worker_audit(
+                    action='record.created',
+                    entity_type='record',
+                    entity_id=record.id,
+                    old_value=None,
+                    new_value=_record_snapshot(record),
+                    detail=f'auto-marked {rec_status} on check-in close',
+                )
+
+        old_value = _session_snapshot(session)
+        session.status = Session.Status.PENDING_REVIEW
+        session.pending_review_at = current
+        session.save(update_fields=['status', 'pending_review_at'])
+        _log_worker_audit(
+            action='session.pending_review',
+            entity_type='session',
+            entity_id=session.id,
+            old_value=old_value,
+            new_value=_session_snapshot(session),
+            detail=f'absence processing completed ({created_count} records created)',
+        )
+
+    return created_count
+
+
+def finalize_session(session_id, now: datetime | None = None) -> bool:
+    """Lock session and finalize pending_review -> finalized_unreviewed after 48 hours."""
+    current = now or timezone.now()
+    cutoff = current - timedelta(hours=48)
+    with transaction.atomic():
+        session = Session.objects.select_for_update().filter(pk=session_id).first()
+        if (
+            session is None
+            or session.status != Session.Status.PENDING_REVIEW
+            or session.pending_review_at is None
+            or session.pending_review_at > cutoff
+        ):
+            return False
+
+        old_value = _session_snapshot(session)
+        session.status = Session.Status.FINALIZED_UNREVIEWED
+        session.save(update_fields=['status'])
+        _log_worker_audit(
+            action='session.finalized_unreviewed',
+            entity_type='session',
+            entity_id=session.id,
+            old_value=old_value,
+            new_value=_session_snapshot(session),
+            detail='finalized after 48 hours without review',
+        )
+    return True
