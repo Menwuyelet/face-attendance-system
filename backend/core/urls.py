@@ -6,4 +6,5 @@ urlpatterns = [
     path('api/v1/', include('accounts.urls')),
     path('api/v1/', include('shifts.urls')),
     path('api/v1/', include('leaves.urls')),
+    path('api/v1/', include('attendance.urls')),
 ]

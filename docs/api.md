@@ -10,7 +10,7 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 - Request and response bodies are JSON unless stated otherwise. Image uploads use `multipart/form-data`.
 - Users authenticate with `Authorization: Bearer <access token>`.
 - Devices authenticate with `Authorization: Device <key>`.
-- Paginated list endpoints (`/users/`, `/departments/`, `/employees/`, `/shifts/`, `/employees/{id}/shift-assignments/`, `/shifts/{id}/substitutions/`, `/leaves/`) use page-number pagination (`?page=1&page_size=50`; default `50`, max `100`) and return `{ count, next, previous, results }`.
+- Paginated list endpoints (`/users/`, `/departments/`, `/employees/`, `/shifts/`, `/employees/{id}/shift-assignments/`, `/shifts/{id}/substitutions/`, `/leaves/`, `/sessions/`, `/records/`) use page-number pagination (`?page=1&page_size=50`; default `50`, max `100`) and return `{ count, next, previous, results }`.
 
 ## 2. Roles and access
 
@@ -96,15 +96,15 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 
 | Method and path | Who | Purpose |
 |---|---|---|
-| GET `/sessions/` | hr, mgr | Filter by shift, date, type, status |
-| POST `/sessions/` | hr, mgr | Create one the job missed (no auto-create). Body: `shift_id`, `date`, `type`, optional `opening_time`, `close_time`. Sets `scheduled`, `open`, or `closed` based on current time. Duplicate returns 409 |
-| GET `/sessions/{id}/` | hr, mgr | Details with records and events |
-| PATCH `/sessions/{id}/` | mgr, hr | Edit times of a `scheduled` session, or `close_time` of an `open` one (`close_time > opening_time`; no new times in the past—use `/close/` to close now; rejects overlap with the shift's other session) |
-| POST `/sessions/{id}/open/`, `/close/` | mgr, hr | Act before the schedule does (keeps planned `opening_time`/`close_time`; stores actual times in `opened_at`/`closed_at`) |
-| POST `/sessions/{id}/approve/` | mgr | Approve the whole session |
-| POST `/sessions/{id}/manual-entries/` | mgr, hr | `employee_id`, `occurred_at`, `reason`. `occurred_at` cannot be in the future, must be within 24 hours after check-in opens, and check-out must be after check-in. A manual check-in after absence marking sets `check_in_at` and updates `absent` to `present` or `late` using `occurred_at` (audited). A mgr cannot enter their own, or enter any after the session is `approved` or `finalized_unreviewed` (409). hr can |
-| GET `/records/` | hr, mgr | Filter by date, employee, shift, `incomplete`, `is_manager` |
-| PATCH `/records/{id}/` | hr | Correct status or times, `reason` required |
+| GET `/sessions/` | hr, mgr | List (paginated); filter by `shift` (`404` if outside `mgr` scope for date), `date`, `type`, `status` |
+| POST `/sessions/` | hr, mgr | Create one the job missed (no auto-create). Body: `shift_id` (UUID string), `date`, `type`, optional `opening_time`, `close_time` (defaults computed from shift settings). Non-working day allowed with `warnings` notice. Sets `scheduled`, `open`, or `closed` based on current time (`in` closing enqueues absences; `out` closing enters `pending_review`). Duplicate or overlap returns `409` |
+| GET `/sessions/{id}/` | hr, mgr | Details (`is_missed`) with records (`is_incomplete`, `on_leave_conflict`, `is_manager`) and events |
+| PATCH `/sessions/{id}/` | mgr, hr | Edit times of a `scheduled` session, or `close_time` of an `open` one (`close_time > opening_time`; no new times in the past—use `/close/` to close now; overlap with another session returns `409`; other statuses return `409`; audited) |
+| POST `/sessions/{id}/open/`, `/close/` | mgr, hr | Act before the schedule does (keeps planned `opening_time`/`close_time`; stores actual times in `opened_at`/`closed_at`; `/open/` rejects if not `scheduled` or `close_time <= now` with `409`; `/close/` rejects if not `open` with `409`; audited) |
+| POST `/sessions/{id}/approve/` | mgr | Approve the whole session (`hr` gets `403`, out-of-scope `mgr` gets `404`, non-`pending_review` gets `409`; audited) |
+| POST `/sessions/{id}/manual-entries/` | mgr, hr | `employee_id` (UUID string), `occurred_at`, `reason`. Allowed in `open`/`closed`/`pending_review` for `mgr` (`approved`/`finalized_unreviewed`/`scheduled` return `409`), and in all except `scheduled` for `hr`. Employee must be assigned to the shift on `session.date` (`400`) and not deactivated on/before `session.date` (`409`). Repeat entry for same type returns `409`. `occurred_at` cannot be in the future, must be within 24 hours after check-in opens, and check-out must be after check-in. Manual check-in updates `absent` or `on_leave` to `present` or `late` using `occurred_at`; check-out with no check-in keeps `absent`/`on_leave` or creates `present` (flagged `incomplete`). A `mgr` cannot enter their own (`403`); audited |
+| GET `/records/` | hr, mgr | List (paginated); filter by `date`, `employee`, `shift` (`404` if outside `mgr` scope), `incomplete`, `is_manager` |
+| PATCH `/records/{id}/` | hr | Correct `status`, `check_in_at`, and/or `check_out_at` (`check_out_at > check_in_at` when both set), `reason` required; does not create an `AttendanceEvent` or auto-recalculate `status`; audited |
 
 ### 4.6 Leave, reports and audit
 

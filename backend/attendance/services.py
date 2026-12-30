@@ -5,12 +5,13 @@ from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import BooleanField, Case, Exists, OuterRef, Q, QuerySet, Value, When
 from django.utils import timezone
 
+from accounts.models import User
 from audit.services import log_audit
 from leaves.models import Leave
-from shifts.models import Shift, ShiftAssignment
+from shifts.models import ManagerSubstitution, Shift, ShiftAssignment
 
 from .models import Record, Session
 
@@ -41,6 +42,75 @@ def calculate_session_windows(
     out_open = end_local.astimezone(dt_timezone.utc) + timedelta(minutes=shift.check_out_opens_after)
     out_close = out_open + timedelta(minutes=shift.session_duration)
     return (in_open, in_close), (out_open, out_close)
+
+
+def calculate_check_in_status(shift: Shift, shift_date: date, occurred_at: datetime) -> str:
+    """Return 'present' if occurred_at <= start_time + grace_period in ORG_TIME_ZONE, else 'late'."""
+    tz = ZoneInfo(settings.ORG_TIME_ZONE)
+    start_local = datetime.combine(shift_date, shift.start_time, tzinfo=tz)
+    deadline_utc = start_local.astimezone(dt_timezone.utc) + timedelta(minutes=shift.grace_period)
+    return Record.Status.PRESENT if occurred_at <= deadline_utc else Record.Status.LATE
+
+
+def filter_sessions_for_manager(queryset: QuerySet[Session], user: User) -> QuerySet[Session]:
+    """Filter Session queryset to sessions managed by user on session.date (including substitutions)."""
+    active_sub = ManagerSubstitution.objects.filter(
+        shift_id=OuterRef('shift_id'),
+        start_date__lte=OuterRef('date'),
+        end_date__gte=OuterRef('date'),
+    )
+    sub_for_user = active_sub.filter(substitute=user)
+    return queryset.filter(
+        (Q(shift__manager=user) & ~Exists(active_sub)) | Exists(sub_for_user)
+    )
+
+
+def filter_records_for_manager(queryset: QuerySet[Record], user: User) -> QuerySet[Record]:
+    """Filter Record queryset to records whose (shift, date) is managed by user (including substitutions)."""
+    active_sub = ManagerSubstitution.objects.filter(
+        shift_id=OuterRef('shift_id'),
+        start_date__lte=OuterRef('date'),
+        end_date__gte=OuterRef('date'),
+    )
+    sub_for_user = active_sub.filter(substitute=user)
+    return queryset.filter(
+        (Q(shift__manager=user) & ~Exists(active_sub)) | Exists(sub_for_user)
+    )
+
+
+def annotate_records(queryset: QuerySet[Record]) -> QuerySet[Record]:
+    """Annotate Record rows with derived on_leave_conflict and is_manager booleans."""
+    leave_exists = Leave.objects.filter(
+        employee_id=OuterRef('employee_id'),
+        start_date__lte=OuterRef('date'),
+        end_date__gte=OuterRef('date'),
+    )
+    return queryset.annotate(
+        has_leave=Exists(leave_exists),
+        is_manager_flag=Case(
+            When(employee__user__role=User.Role.SHIFT_MANAGER, then=Value(True)),
+            default=Value(False),
+            output_field=BooleanField(),
+        ),
+    )
+
+
+def session_overlaps_sibling(
+    shift: Shift,
+    opening_time: datetime,
+    close_time: datetime,
+    *,
+    exclude_session_id=None,
+) -> bool:
+    """Return True if [opening_time, close_time) overlaps any other session of shift."""
+    qs = Session.objects.filter(
+        shift=shift,
+        opening_time__lt=close_time,
+        close_time__gt=opening_time,
+    )
+    if exclude_session_id is not None:
+        qs = qs.exclude(pk=exclude_session_id)
+    return qs.exists()
 
 
 def _session_snapshot(session: Session) -> dict:
@@ -344,3 +414,28 @@ def finalize_session(session_id, now: datetime | None = None) -> bool:
             detail='finalized after 48 hours without review',
         )
     return True
+
+
+def event_snapshot(event) -> dict:
+    """Return a JSON-serializable snapshot of an attendance event for audit logs."""
+    return {
+        'session_id': str(event.session_id),
+        'employee_id': str(event.employee_id),
+        'type': event.type,
+        'method': event.method,
+        'device_id': str(event.device_id) if event.device_id else None,
+        'created_by_id': str(event.created_by_id) if event.created_by_id else None,
+        'occurred_at': event.occurred_at.isoformat(),
+        'received_at': event.received_at.isoformat(),
+        'reason': event.reason,
+    }
+
+
+def session_snapshot(session: Session) -> dict:
+    """Public wrapper returning a JSON-serializable snapshot of a session."""
+    return _session_snapshot(session)
+
+
+def record_snapshot(record: Record) -> dict:
+    """Public wrapper returning a JSON-serializable snapshot of a record."""
+    return _record_snapshot(record)
