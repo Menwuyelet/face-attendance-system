@@ -1,5 +1,6 @@
 """Celery tasks for session creation, lifecycle ticks, absence marking, and finalization."""
 
+import logging
 from datetime import timedelta
 
 from celery import shared_task
@@ -14,6 +15,8 @@ from .services import (
     open_session,
     process_check_in_absences,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @shared_task
@@ -52,8 +55,11 @@ def tick_sessions() -> dict[str, int]:
         ).values_list('id', flat=True)
     )
     for sid in missed_ids:
-        if mark_session_missed(sid, now):
-            missed_count += 1
+        try:
+            if mark_session_missed(sid, now):
+                missed_count += 1
+        except Exception:
+            logger.exception('Failed to mark session %s as missed.', sid)
 
     to_open_ids = list(
         Session.objects.filter(
@@ -63,8 +69,11 @@ def tick_sessions() -> dict[str, int]:
         ).values_list('id', flat=True)
     )
     for sid in to_open_ids:
-        if open_session(sid, now):
-            opened_count += 1
+        try:
+            if open_session(sid, now):
+                opened_count += 1
+        except Exception:
+            logger.exception('Failed to open session %s.', sid)
 
     to_close_ids = list(
         Session.objects.filter(
@@ -73,9 +82,12 @@ def tick_sessions() -> dict[str, int]:
         ).values_list('id', flat=True)
     )
     for sid in to_close_ids:
-        if close_session(sid, now, enqueue_absences=mark_check_in_absences.delay):
-            closed_count += 1
-            just_closed_ids.append(sid)
+        try:
+            if close_session(sid, now, enqueue_absences=mark_check_in_absences.delay):
+                closed_count += 1
+                just_closed_ids.append(sid)
+        except Exception:
+            logger.exception('Failed to close session %s.', sid)
 
     stuck_closed_ids = list(
         Session.objects.filter(
@@ -86,8 +98,11 @@ def tick_sessions() -> dict[str, int]:
         .values_list('id', flat=True)
     )
     for sid in stuck_closed_ids:
-        mark_check_in_absences.delay(str(sid))
-        requeued_count += 1
+        try:
+            mark_check_in_absences.delay(str(sid))
+            requeued_count += 1
+        except Exception:
+            logger.exception('Failed to re-queue absence task for session %s.', sid)
 
     return {
         'missed': missed_count,

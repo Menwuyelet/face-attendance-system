@@ -12,8 +12,9 @@ from accounts.models import Department, Employee
 from attendance.models import Record, Session
 from attendance.services import (
     close_session,
-    create_sessions_for_window,
     finalize_session,
+    mark_session_missed as real_mark_session_missed,
+    open_session as real_open_session,
     process_check_in_absences,
 )
 from attendance.tasks import (
@@ -306,6 +307,149 @@ class AttendanceJobTests(TestCase):
         self.assertEqual(due.status, Session.Status.FINALIZED_UNREVIEWED)
         self.assertEqual(not_due.status, Session.Status.PENDING_REVIEW)
         self.assertFalse(finalize_session(due.id, now))
+
+class TickErrorHandlingTests(TransactionTestCase):
+    """Verify tick_sessions logs per-session failures (including on_commit enqueue) and continues."""
+
+    def test_tick_job_logs_and_continues_on_per_session_errors(self):
+        """Log per-session failures with session ID and continue processing all remaining sessions."""
+        dept = Department.objects.create(name='Operations')
+        manager = User.objects.create_user(
+            email='err-mgr@example.com',
+            password='Str0ng!Passphrase#2026',
+            role=User.Role.SHIFT_MANAGER,
+            must_change_password=False,
+        )
+        shift = Shift.objects.create(
+            name='Morning',
+            department=dept,
+            manager=manager,
+            start_time=time(8, 0),
+            end_time=time(16, 0),
+            working_days=[1, 2, 3, 4, 5],
+            grace_period=10,
+        )
+        other_shift = Shift.objects.create(
+            name='Afternoon',
+            department=dept,
+            manager=manager,
+            start_time=time(13, 0),
+            end_time=time(21, 0),
+            working_days=[1, 2, 3, 4, 5],
+            grace_period=10,
+        )
+        base = datetime(2027, 1, 4, 8, 0, tzinfo=dt_timezone.utc)
+
+        m_fail = Session.objects.create(
+            shift=shift,
+            date=date(2027, 1, 1),
+            type=Session.Type.IN,
+            opening_time=base - timedelta(days=3, minutes=30),
+            close_time=base - timedelta(days=3),
+        )
+        m_ok = Session.objects.create(
+            shift=other_shift,
+            date=date(2027, 1, 1),
+            type=Session.Type.IN,
+            opening_time=base - timedelta(days=3, minutes=30),
+            close_time=base - timedelta(days=3),
+        )
+        o_fail = Session.objects.create(
+            shift=shift,
+            date=date(2027, 1, 4),
+            type=Session.Type.IN,
+            opening_time=base - timedelta(minutes=5),
+            close_time=base + timedelta(minutes=25),
+        )
+        o_ok = Session.objects.create(
+            shift=other_shift,
+            date=date(2027, 1, 4),
+            type=Session.Type.IN,
+            opening_time=base - timedelta(minutes=5),
+            close_time=base + timedelta(minutes=25),
+        )
+        c_fail = Session.objects.create(
+            shift=shift,
+            date=date(2027, 1, 2),
+            type=Session.Type.IN,
+            opening_time=base - timedelta(days=2, minutes=30),
+            close_time=base - timedelta(days=2),
+            opened_at=base - timedelta(days=2, minutes=30),
+            status=Session.Status.OPEN,
+        )
+        c_ok = Session.objects.create(
+            shift=other_shift,
+            date=date(2027, 1, 2),
+            type=Session.Type.IN,
+            opening_time=base - timedelta(days=2, minutes=30),
+            close_time=base - timedelta(days=2),
+            opened_at=base - timedelta(days=2, minutes=30),
+            status=Session.Status.OPEN,
+        )
+        q_fail = Session.objects.create(
+            shift=shift,
+            date=date(2027, 1, 3),
+            type=Session.Type.IN,
+            opening_time=base - timedelta(days=1, minutes=30),
+            close_time=base - timedelta(days=1),
+            opened_at=base - timedelta(days=1, minutes=30),
+            closed_at=base - timedelta(days=1),
+            status=Session.Status.CLOSED,
+        )
+        q_ok = Session.objects.create(
+            shift=other_shift,
+            date=date(2027, 1, 3),
+            type=Session.Type.IN,
+            opening_time=base - timedelta(days=1, minutes=30),
+            close_time=base - timedelta(days=1),
+            opened_at=base - timedelta(days=1, minutes=30),
+            closed_at=base - timedelta(days=1),
+            status=Session.Status.CLOSED,
+        )
+
+        def flaky_missed(sid, now):
+            if sid == m_fail.id:
+                raise RuntimeError('missed boom')
+            return real_mark_session_missed(sid, now)
+
+        def flaky_open(sid, now):
+            if sid == o_fail.id:
+                raise RuntimeError('open boom')
+            return real_open_session(sid, now)
+
+        enqueued: list[str] = []
+
+        def flaky_delay(sid: str):
+            if sid in (str(c_fail.id), str(q_fail.id)):
+                raise RuntimeError(f'broker boom for {sid}')
+            enqueued.append(sid)
+
+        with patch('attendance.tasks.timezone.now', return_value=base):
+            with patch('attendance.tasks.mark_session_missed', side_effect=flaky_missed):
+                with patch('attendance.tasks.open_session', side_effect=flaky_open):
+                    with patch.object(mark_check_in_absences, 'delay', side_effect=flaky_delay):
+                        with self.assertLogs('attendance.tasks', level='ERROR') as logs:
+                            stats = tick_sessions()
+
+        self.assertEqual(stats, {'missed': 1, 'opened': 1, 'closed': 1, 'requeued': 1})
+        self.assertEqual(sorted(enqueued), sorted([str(c_ok.id), str(q_ok.id)]))
+
+        m_ok.refresh_from_db()
+        m_fail.refresh_from_db()
+        o_ok.refresh_from_db()
+        o_fail.refresh_from_db()
+        c_ok.refresh_from_db()
+        c_fail.refresh_from_db()
+        self.assertEqual(m_ok.status, Session.Status.PENDING_REVIEW)
+        self.assertEqual(m_fail.status, Session.Status.SCHEDULED)
+        self.assertEqual(o_ok.status, Session.Status.OPEN)
+        self.assertEqual(o_fail.status, Session.Status.SCHEDULED)
+        self.assertEqual(c_ok.status, Session.Status.CLOSED)
+        self.assertEqual(c_fail.status, Session.Status.CLOSED)
+
+        combined_logs = '\n'.join(logs.output)
+        for bad in (m_fail, o_fail, c_fail, q_fail):
+            self.assertIn(str(bad.id), combined_logs)
 
 
 class SessionCloseConcurrencyTests(TransactionTestCase):
