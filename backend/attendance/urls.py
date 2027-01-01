@@ -3,6 +3,7 @@
 from django.urls import path
 
 from .views import (
+    AttendanceCSVReportView,
     RecordDetailView,
     RecordListView,
     SessionApproveView,
@@ -24,4 +25,5 @@ urlpatterns = [
     path('records/', RecordListView.as_view(), name='records-list'),
     path('records/<uuid:pk>/', RecordDetailView.as_view(), name='records-detail'),
     path('scans/', ScanSubmitView.as_view(), name='scans-submit'),
+    path('reports/attendance.csv', AttendanceCSVReportView.as_view(), name='reports-attendance-csv'),
 ]

@@ -1,11 +1,13 @@
 """API views for sessions, manual entries, session review, and attendance records."""
 
+import csv
 import uuid
 from datetime import date, timedelta
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Q
+from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -993,3 +995,100 @@ class ScanSubmitView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+
+MAX_REPORT_RANGE_DAYS = 365  # 366 inclusive days (supports leap years)
+_CSV_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+class _CSVStreamBuffer:
+    """Minimal write-through buffer adapter for streaming csv.writer output."""
+
+    def write(self, value: str) -> str:
+        """Return each formatted CSV row immediately."""
+        return value
+
+
+def _csv_safe(value) -> str:
+    """Convert value to text and neutralize spreadsheet formula injection prefixes."""
+    if value is None:
+        return ''
+    text = str(value)
+    if text.startswith(_CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
+
+
+class AttendanceCSVReportView(APIView):
+    """Stream attendance records as CSV for HR (all) or shift managers (own managed sessions)."""
+
+    permission_classes = [IsAuthenticated, PasswordChangeNotRequired, (IsHR | IsShiftManager)]
+
+    def get(self, request):
+        """Validate date range/department filters and stream formula-safe CSV rows."""
+        start_raw = request.query_params.get('start_date')
+        end_raw = request.query_params.get('end_date')
+        if not start_raw or not end_raw:
+            raise ValidationError({'detail': 'Both start_date and end_date are required.'})
+
+        start_date = _parse_date_param(start_raw, 'start_date')
+        end_date = _parse_date_param(end_raw, 'end_date')
+        if end_date < start_date:
+            raise ValidationError({'end_date': 'end_date cannot be before start_date.'})
+        if (end_date - start_date).days > MAX_REPORT_RANGE_DAYS:
+            raise ValidationError({'end_date': 'Date range cannot exceed 366 days.'})
+
+        queryset = annotate_records(
+            Record.objects.select_related('shift__department', 'employee')
+            .filter(date__gte=start_date, date__lte=end_date)
+        )
+        if request.user.role == User.Role.SHIFT_MANAGER:
+            queryset = filter_records_for_manager(queryset, request.user)
+
+        dept_param = request.query_params.get('department')
+        if dept_param is not None:
+            dept_uuid = _parse_uuid_str(request.query_params, 'department')
+            queryset = queryset.filter(shift__department_id=dept_uuid)
+
+        queryset = queryset.order_by('date', 'shift__department__name', 'shift__name', 'employee__name', 'employee__last_name', 'id')
+
+        header = [
+            'date',
+            'department',
+            'shift',
+            'employee_name',
+            'employee_last_name',
+            'status',
+            'check_in_at',
+            'check_out_at',
+            'is_incomplete',
+            'on_leave_conflict',
+            'is_manager',
+        ]
+
+        def row_generator():
+            """Yield CSV header and one escaped row per attendance record."""
+            writer = csv.writer(_CSVStreamBuffer())
+            yield writer.writerow(header)
+            for record in queryset.iterator():
+                on_leave_conflict = bool(
+                    record.has_leave and record.status in (Record.Status.PRESENT, Record.Status.LATE)
+                )
+                yield writer.writerow([
+                    _csv_safe(record.date.isoformat()),
+                    _csv_safe(record.shift.department.name),
+                    _csv_safe(record.shift.name),
+                    _csv_safe(record.employee.name),
+                    _csv_safe(record.employee.last_name),
+                    _csv_safe(record.status),
+                    _csv_safe(format_org_timestamp(record.check_in_at) if record.check_in_at else ''),
+                    _csv_safe(format_org_timestamp(record.check_out_at) if record.check_out_at else ''),
+                    _csv_safe(str(record.is_incomplete).lower()),
+                    _csv_safe(str(on_leave_conflict).lower()),
+                    _csv_safe(str(bool(record.is_manager_flag)).lower()),
+                ])
+
+        filename = f'attendance_{start_date.isoformat()}_{end_date.isoformat()}.csv'
+        response = StreamingHttpResponse(row_generator(), content_type='text/csv; charset=utf-8')
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        return response

@@ -31,7 +31,7 @@ Manual attendance is slow to collect, hard to verify and hard to correct with ac
 
 | Role | Can do |
 | --- | --- |
-| System admin | Operate the system, manage user accounts and devices, record consent and enroll faces, view user and device audit entries |
+| System admin | Operate the system, manage user accounts and devices, record consent and enroll faces, view user, device, and biometrics audit entries |
 | GM/HR | See all departments and shifts, manage departments, register employees, assign shifts and shift managers, manage sessions, handle manual entries (including managers’ and after approval/finalization) and leave, correct records, view audit entries |
 | Shift manager (DM) | Run sessions for assigned shifts, set check-in and check-out times, enter manual attendance and leave for others, review sessions, export reports for own sessions |
 | Capture device | Send captured data only. It has its own revocable key tied to a department |
@@ -59,7 +59,7 @@ If nobody acts within 48 hours of `pending_review_at`, the system sets `Finalize
 
 | Interface | Users | Main screens |
 | --- | --- | --- |
-| Administration | System admin | User accounts, capture devices and their keys, enrollment (consent and face capture), user/device audit |
+| Administration | System admin | User accounts, capture devices and their keys, enrollment (consent and face capture), user/device/biometrics audit |
 | HR | GM/HR | Departments, employees, shifts, manager assignment, sessions, corrections, reports, audit |
 | Shift management | Shift manager | Sessions, manual entry, leave, session review, reports |
 | Capture page | Employees at the door | Camera preview, automatic capture, result message |
