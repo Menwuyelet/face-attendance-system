@@ -16,6 +16,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from audit.services import log_audit
+from biometrics.models import Biometrics
 from core.pagination import StandardPageNumberPagination
 from shifts.models import Shift, ShiftAssignment
 from shifts.permissions import IsShiftManager
@@ -424,7 +425,15 @@ class EmployeeListCreateView(APIView):
             else:
                 raise ValidationError({'active': 'Must be "true" or "false".'})
 
-        # TODO: Support `enrolled` filter once biometrics exist.
+        enrolled_param = request.query_params.get('enrolled')
+        if enrolled_param is not None:
+            normalized = enrolled_param.strip().lower()
+            if normalized == 'true':
+                queryset = queryset.filter(biometrics__isnull=False)
+            elif normalized == 'false':
+                queryset = queryset.filter(biometrics__isnull=True)
+            else:
+                raise ValidationError({'enrolled': 'Must be "true" or "false".'})
 
         paginator = StandardPageNumberPagination()
         page = paginator.paginate_queryset(queryset, request, view=self)
@@ -556,7 +565,19 @@ class EmployeeDeactivateView(APIView):
 
             employee.deactivated_at = now
             employee.save(update_fields=['deactivated_at'])
-            # TODO: Delete biometrics immediately once the biometrics model exists.
+            biometrics = Biometrics.objects.filter(employee=employee).first()
+            if biometrics is not None:
+                biometrics_id = biometrics.id
+                biometrics.delete()
+                log_audit(
+                    actor=request.user,
+                    action='biometrics.deleted',
+                    entity_type='biometrics',
+                    entity_id=biometrics_id,
+                    old_value={'employee_id': str(employee.id), 'enrolled': True},
+                    new_value={'employee_id': str(employee.id), 'enrolled': False},
+                    reason='Employee deactivated',
+                )
             log_audit(
                 actor=request.user,
                 action='employee.deactivated',

@@ -65,12 +65,12 @@ Related documents: [PRD](prd.md) · [Data model](data-model.md) · [Architecture
 |---|---|---|
 | GET `/departments/` | admin, hr, mgr | List (paginated) |
 | POST `/departments/`, PATCH `/departments/{id}/` | hr | Create or rename (case-insensitive unique name; audited) |
-| GET `/employees/` | admin, hr, mgr | List (paginated), with `department` (UUID), `shift` (UUID; `404` if outside `mgr` scope), and `active` (`true`/`false`, derived from `deactivated_at` being null) filters (`enrolled` pending biometrics). `mgr` sees employees with current or future assignments on their managed shifts. `admin` and `mgr` see `id`, `name`, `last_name`, `department_id`, and `department_name` only |
+| GET `/employees/` | admin, hr, mgr | List (paginated), with `department` (UUID), `shift` (UUID; `404` if outside `mgr` scope), `active` (`true`/`false`, derived from `deactivated_at` being null), and `enrolled` (`true`/`false`, derived from `biometrics` existence) filters. `mgr` sees employees with current or future assignments on their managed shifts. `admin` and `mgr` see `id`, `name`, `last_name`, `department_id`, and `department_name` only |
 | POST `/employees/` | hr | Create (`name`, `last_name`, `department_id`; audited) |
 | GET, PATCH `/employees/{id}/` | hr | View or edit (`name`, `last_name`, `department_id`; changing department with current/future assignments returns `409`; audited) |
-| POST `/employees/{id}/deactivate/` | hr | Set `deactivated_at`, end current shift assignment today, delete future assignments, and archive any active linked user account with token revocation in the same transaction (each change audited; already deactivated, linked user managing a shift, or linked user holding a current/future substitution returns `409`). Biometric deletion pending biometrics model |
-| PUT `/employees/{id}/biometrics/` | admin | Multipart image and consent. Enroll or replace |
-| DELETE `/employees/{id}/biometrics/` | admin | Withdraw consent, delete face data, and clear `consent_date` (audited) |
+| POST `/employees/{id}/deactivate/` | hr | Set `deactivated_at`, delete biometrics if enrolled, end current shift assignment today, delete future assignments, and archive any active linked user account with token revocation in the same transaction (each change audited; already deactivated, linked user managing a shift, or linked user holding a current/future substitution returns `409`) |
+| PUT `/employees/{id}/biometrics/` | admin | Multipart `image` (JPEG or PNG, decoded and checked, max 5 MB, max `4096×4096` px / `16,000,000` pixels; too large returns `413`, invalid/unreadable/oversized dimensions returns `400`) and `consent=true` (`400` otherwise). Enroll or replace encrypted embedding (`422` `no_face` / `multiple_faces`; deactivated employee returns `409`). Keeps existing `consent_date` if already set, else sets today in `ORG_TIME_ZONE`. Returns `200` with `employee_id`, `enrolled`, and `consent_date` (audited, never stores photo or returns/logs embedding) |
+| DELETE `/employees/{id}/biometrics/` | admin | Withdraw consent, delete face data, and clear `consent_date` (audited, returns `204`; deactivated employee or active employee with neither biometrics nor `consent_date` returns `404`; never deletes the user or employee) |
 | GET, POST `/employees/{id}/shift-assignments/` | hr | History (paginated), or assign/reassign from a date (same department only; starts tomorrow at the earliest; ends overlapping current assignment at `start_date - 1`; overlapping future assignment returns `409`; deactivated employee returns `409`; audited) |
 | PATCH `/shift-assignments/{id}/` | hr | Edit `end_date` only (empty or `>= today` in `ORG_TIME_ZONE`, else `400`; `end_date >= start_date`; past assignments locked `409`; overlap returns `409`; audited) |
 
@@ -143,7 +143,7 @@ Success, 200:
 | 401 | Unknown or revoked device key |
 | 409 | `no_open_session` |
 | 413 | Image too large |
-| 422 | `no_face`, `multiple_faces`, `poor_quality` or `not_recognized` |
+| 422 | `no_face`, `multiple_faces`, or `not_recognized` |
 | 429 | Too many requests |
 
 Matching covers employees in all open sessions of the device's department. The matched employee's shift selects the session. Possible `flags` include `on_leave` (a check-in while on leave sets `present` or `late` and derives the conflict from `leave`; a check-out with no check-in leaves `on_leave` unchanged) and `incomplete` (a check-out with no check-in keeps `status` as `absent` or `on_leave`—or creates the record as `present`, flagged `incomplete`, not `absent`, when the check-in session was missed with `opened_at` empty; a record is incomplete only when exactly one of `check_in_at` and `check_out_at` is set).

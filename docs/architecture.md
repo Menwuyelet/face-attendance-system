@@ -135,4 +135,5 @@ Not yet load tested. Extraction took about 333 ms on one CPU core, planned as 0.
 - One reference photo per employee may cause false rejections.
 - InsightFace's pretrained models are limited to non-commercial research.
 - The recognition library selects the largest detected face (by bounding-box area) in commit `6ebdb9f`.
+- `poor_quality` face image-quality rejection is omitted in version 1 because the pinned recognition library does not expose quality scoring.
 - A browser-stored device key can be copied by someone with access to the tablet.

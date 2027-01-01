@@ -8,4 +8,5 @@ urlpatterns = [
     path('api/v1/', include('leaves.urls')),
     path('api/v1/', include('attendance.urls')),
     path('api/v1/', include('devices.urls')),
+    path('api/v1/', include('biometrics.urls')),
 ]

@@ -104,6 +104,7 @@ INSTALLED_APPS = [
     'leaves',
     'attendance',
     'devices',
+    'biometrics',
 ]
 
 MIDDLEWARE = [
@@ -232,6 +233,12 @@ LANGUAGE_CODE = 'en-us'
 # All timestamps are stored in UTC; shift dates are computed in ORG_TIME_ZONE.
 TIME_ZONE = 'UTC'
 ORG_TIME_ZONE = _get_env('ORG_TIME_ZONE', 'UTC')
+
+# Biometrics (BIOMETRIC_SECRET_KEY has no default and is validated lazily on first use).
+BIOMETRIC_SECRET_KEY = _get_env('BIOMETRIC_SECRET_KEY', '')
+FACE_CTX_ID = _get_int('FACE_CTX_ID', -1, min_value=-1)
+FACE_MODEL_NAME = _get_env('FACE_MODEL_NAME', 'buffalo_l')
+FACE_DET_SIZE = _get_int('FACE_DET_SIZE', 640, min_value=1)
 
 USE_I18N = True
 

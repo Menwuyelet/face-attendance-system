@@ -5,3 +5,4 @@ djangorestframework-simplejwt==5.5.1
 redis==6.4.0
 celery==5.7.0
 packaging==26.4
+face-recognition-service @ git+https://github.com/Menwuyelet/face_recognition_service.git@6ebdb9f18616089f39871a32ecf33581f3b45407
