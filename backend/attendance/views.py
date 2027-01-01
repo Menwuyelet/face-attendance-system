@@ -147,7 +147,7 @@ class SessionListCreateView(APIView):
         try:
             with transaction.atomic():
                 # Lock shift before checking scope, duplicates, overlap, and inserting.
-                shift = get_object_or_404(Shift.objects.select_for_update(), pk=shift_uuid)
+                shift = get_object_or_404(Shift.objects.select_for_update(of=('self',)).order_by(), pk=shift_uuid)
                 if request.user.role == User.Role.SHIFT_MANAGER:
                     if not _manager_can_access(request.user, shift.pk, target_date):
                         return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
@@ -241,7 +241,7 @@ class SessionDetailView(APIView):
 
         with transaction.atomic():
             # Lock order: shift -> session.
-            shift = get_object_or_404(Shift.objects.select_for_update(), pk=peek.shift_id)
+            shift = get_object_or_404(Shift.objects.select_for_update(of=('self',)).order_by(), pk=peek.shift_id)
             session = get_object_or_404(
                 Session.objects.select_for_update(of=('self',)).select_related('shift'),
                 pk=pk,
@@ -298,7 +298,7 @@ class SessionOpenView(APIView):
 
         with transaction.atomic():
             # Lock order: shift -> session.
-            shift = get_object_or_404(Shift.objects.select_for_update(), pk=peek.shift_id)
+            shift = get_object_or_404(Shift.objects.select_for_update(of=('self',)).order_by(), pk=peek.shift_id)
             session = get_object_or_404(
                 Session.objects.select_for_update(of=('self',)).select_related('shift'),
                 pk=pk,
@@ -350,7 +350,7 @@ class SessionCloseView(APIView):
 
         with transaction.atomic():
             # Lock order: shift -> session.
-            shift = get_object_or_404(Shift.objects.select_for_update(), pk=peek.shift_id)
+            shift = get_object_or_404(Shift.objects.select_for_update(of=('self',)).order_by(), pk=peek.shift_id)
             session = get_object_or_404(
                 Session.objects.select_for_update(of=('self',)).select_related('shift'),
                 pk=pk,
@@ -410,7 +410,7 @@ class SessionApproveView(APIView):
 
         with transaction.atomic():
             # Lock order: shift -> session.
-            shift = get_object_or_404(Shift.objects.select_for_update(), pk=peek.shift_id)
+            shift = get_object_or_404(Shift.objects.select_for_update(of=('self',)).order_by(), pk=peek.shift_id)
             session = get_object_or_404(
                 Session.objects.select_for_update(of=('self',)).select_related('shift'),
                 pk=pk,
@@ -459,7 +459,7 @@ class SessionManualEntryView(APIView):
         with transaction.atomic():
             # Lock order: employee -> shift -> session -> record.
             employee = get_object_or_404(Employee.objects.select_for_update(), pk=employee_uuid)
-            shift = get_object_or_404(Shift.objects.select_for_update(), pk=peek.shift_id)
+            shift = get_object_or_404(Shift.objects.select_for_update(of=('self',)).order_by(), pk=peek.shift_id)
             session = get_object_or_404(
                 Session.objects.select_for_update(of=('self',)).select_related('shift'),
                 pk=pk,
@@ -519,7 +519,7 @@ class SessionManualEntryView(APIView):
                 )
 
             record = (
-                Record.objects.select_for_update()
+                Record.objects.select_for_update(of=('self',)).order_by()
                 .filter(employee=employee, shift=shift, date=session.date)
                 .first()
             )

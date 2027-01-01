@@ -214,23 +214,24 @@ class ShiftSessionSettingsView(APIView):
 
     def patch(self, request, pk):
         """Validate and save session timing offsets, duration, and grace period."""
-        if request.user.role == User.Role.HR:
-            shift = get_object_or_404(Shift.objects.select_related('department'), pk=pk)
-        else:
-            shift = get_object_or_404(managed_shifts_for(request.user).select_related('department'), pk=pk)
-
-        old_value = {
-            'grace_period': shift.grace_period,
-            'check_in_opens_before': shift.check_in_opens_before,
-            'check_out_opens_after': shift.check_out_opens_after,
-            'session_duration': shift.session_duration,
-        }
-        serializer = ShiftSessionSettingsSerializer(data=request.data, context={'shift': shift})
-        serializer.is_valid(raise_exception=True)
-
         fields = ('grace_period', 'check_in_opens_before', 'check_out_opens_after', 'session_duration')
-        updated_fields = []
         with transaction.atomic():
+            # Lock shift before checking manager scope, snapshotting old_value, or validating timing.
+            shift = get_object_or_404(
+                Shift.objects.select_for_update(of=('self',)).order_by().select_related('department'),
+                pk=pk,
+            )
+            if (
+                request.user.role != User.Role.HR
+                and not managed_shifts_for(request.user).filter(pk=shift.pk).exists()
+            ):
+                return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+            old_value = {field: getattr(shift, field) for field in fields}
+            serializer = ShiftSessionSettingsSerializer(data=request.data, context={'shift': shift})
+            serializer.is_valid(raise_exception=True)
+
+            updated_fields = []
             for field in fields:
                 if field in serializer.validated_data:
                     setattr(shift, field, serializer.validated_data[field])
@@ -280,7 +281,7 @@ class EmployeeShiftAssignmentListCreateView(APIView):
             with transaction.atomic():
                 # Lock order: employee -> shift; re-check invariants after locking.
                 employee = get_object_or_404(Employee.objects.select_for_update(), pk=employee_pk)
-                shift = get_object_or_404(Shift.objects.select_for_update(), pk=shift_id)
+                shift = get_object_or_404(Shift.objects.select_for_update(of=('self',)).order_by(), pk=shift_id)
                 if employee.deactivated_at is not None:
                     return Response(
                         {'detail': 'Cannot assign a shift to a deactivated employee.'},
@@ -407,7 +408,7 @@ class ShiftSubstitutionListCreateView(APIView):
                     if substitute_uuid is not None
                     else None
                 )
-                shift = get_object_or_404(Shift.objects.select_for_update(), pk=shift_pk)
+                shift = get_object_or_404(Shift.objects.select_for_update(of=('self',)).order_by(), pk=shift_pk)
 
                 serializer = ManagerSubstitutionCreateSerializer(
                     data=request.data,
@@ -471,7 +472,7 @@ class ShiftSubstitutionDetailView(APIView):
                     if substitute_uuid is not None
                     else None
                 )
-                shift = get_object_or_404(Shift.objects.select_for_update(), pk=peek.shift_id)
+                shift = get_object_or_404(Shift.objects.select_for_update(of=('self',)).order_by(), pk=peek.shift_id)
                 substitution = get_object_or_404(
                     ManagerSubstitution.objects.select_for_update(of=('self',)).select_related('substitute'),
                     pk=pk,

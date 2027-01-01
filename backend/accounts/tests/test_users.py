@@ -1,14 +1,16 @@
 """Tests for admin-only user management endpoints and audit entries."""
 
+import threading
 import uuid
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
-from django.test import override_settings
+from django.db import close_old_connections, connection
+from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
 
 from accounts.models import Department, Employee
@@ -317,3 +319,88 @@ class UserManagementAPITests(APITestCase):
         self._auth_as(self.admin_user)
         archived_res = self.client.post(reverse('users-reset-password', kwargs={'pk': self.hr_user.pk}))
         self.assertEqual(archived_res.status_code, status.HTTP_409_CONFLICT)
+
+
+class UserUnarchiveDeactivateConcurrencyTests(TransactionTestCase):
+    """Verify employee -> user locking prevents unarchiving a user during employee deactivation."""
+
+    def test_concurrent_unarchive_versus_deactivate_keeps_user_archived(self):
+        """Race unarchive and employee deactivate; a deactivated employee's user must end archived."""
+        dept = Department.objects.create(name='Ops')
+        admin_user = User.objects.create_user(
+            email='unarch-race-admin@example.com',
+            password='Str0ng!Passphrase#2026',
+            role=User.Role.SYSTEM_ADMIN,
+            must_change_password=False,
+        )
+        hr_user = User.objects.create_user(
+            email='unarch-race-hr@example.com',
+            password='Str0ng!Passphrase#2026',
+            role=User.Role.HR,
+            must_change_password=False,
+        )
+        employee = Employee.objects.create(
+            name='Mina',
+            last_name='Alemu',
+            department=dept,
+        )
+        target_user = User.objects.create_user(
+            email='unarch-race-target@example.com',
+            password='Str0ng!Passphrase#2026',
+            role=User.Role.SHIFT_MANAGER,
+            employee=employee,
+            archived_at=timezone.now(),
+            must_change_password=False,
+        )
+
+        unarchive_url = reverse('users-unarchive', kwargs={'pk': target_user.pk})
+        deactivate_url = reverse('employees-deactivate', kwargs={'pk': employee.pk})
+
+        barrier = threading.Barrier(2)
+        outcomes: dict[str, int] = {}
+        outcomes_lock = threading.Lock()
+
+        def run_unarchive():
+            """Call user unarchive concurrently after waiting at the barrier."""
+            close_old_connections()
+            client = APIClient()
+            client.force_authenticate(user=admin_user)
+            try:
+                barrier.wait(timeout=5)
+                res = client.post(unarchive_url)
+                with outcomes_lock:
+                    outcomes['unarchive'] = res.status_code
+            finally:
+                connection.close()
+
+        def run_deactivate():
+            """Call employee deactivate concurrently after waiting at the barrier."""
+            close_old_connections()
+            client = APIClient()
+            client.force_authenticate(user=hr_user)
+            try:
+                barrier.wait(timeout=5)
+                res = client.post(deactivate_url)
+                with outcomes_lock:
+                    outcomes['deactivate'] = res.status_code
+            finally:
+                connection.close()
+
+        t1 = threading.Thread(target=run_unarchive)
+        t2 = threading.Thread(target=run_deactivate)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        self.assertIn(
+            (outcomes['unarchive'], outcomes['deactivate']),
+            (
+                (status.HTTP_200_OK, status.HTTP_200_OK),
+                (status.HTTP_409_CONFLICT, status.HTTP_200_OK),
+            ),
+        )
+        employee.refresh_from_db()
+        target_user.refresh_from_db()
+        self.assertIsNotNone(employee.deactivated_at)
+        self.assertIsNotNone(target_user.archived_at)

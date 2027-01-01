@@ -228,20 +228,27 @@ class UserUnarchiveView(APIView):
 
     def post(self, request, pk):
         """Clear archived_at on an archived user unless their employee is deactivated."""
-        user = get_object_or_404(User.objects.select_related('employee'), pk=pk)
-        if user.archived_at is None:
-            return Response(
-                {'detail': 'User is not archived.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-        if user.employee_id is not None and user.employee.deactivated_at is not None:
-            return Response(
-                {'detail': 'Cannot unarchive a user whose employee is deactivated.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-
-        previous_archived_at = user.archived_at
+        peek = get_object_or_404(User.objects.only('id', 'employee_id'), pk=pk)
         with transaction.atomic():
+            # Lock order: employee (when linked) -> user, matching EmployeeDeactivateView.
+            employee = (
+                get_object_or_404(Employee.objects.select_for_update(), pk=peek.employee_id)
+                if peek.employee_id is not None
+                else None
+            )
+            user = get_object_or_404(User.objects.select_for_update(), pk=pk)
+            if user.archived_at is None:
+                return Response(
+                    {'detail': 'User is not archived.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if user.employee_id is not None and (employee is None or employee.deactivated_at is not None):
+                return Response(
+                    {'detail': 'Cannot unarchive a user whose employee is deactivated.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            previous_archived_at = user.archived_at
             user.archived_at = None
             user.save(update_fields=['archived_at'])
             log_audit(

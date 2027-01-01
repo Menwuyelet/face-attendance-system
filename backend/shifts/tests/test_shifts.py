@@ -1,20 +1,22 @@
 """API tests for shifts, session settings, assignments, scoping, and deactivation."""
 
+import threading
 import uuid
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
-from django.test import override_settings
+from django.db import close_old_connections, connection
+from django.test import TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APIClient, APITestCase
 
 from accounts.models import Department, Employee
 from audit.models import Audit
 from shifts.models import Shift, ShiftAssignment
-from shifts.services import org_today
+from shifts.services import org_today, validate_shift_timing
 
 User = get_user_model()
 
@@ -475,3 +477,93 @@ class ShiftAndAssignmentAPITests(APITestCase):
         self.assertEqual([e['id'] for e in ok_filter.data['results']], [str(self.emp_ops.id)])
         self.assertEqual(self.client.get(list_url, {'shift': str(self.shift_b.id)}).status_code, status.HTTP_404_NOT_FOUND)
         self.assertEqual(self.client.get(list_url, {'shift': str(uuid.uuid4())}).status_code, status.HTTP_404_NOT_FOUND)
+
+
+class ShiftTimingConcurrencyTests(TransactionTestCase):
+    """Verify Shift row locking serializes concurrent session-settings and shift-detail edits."""
+
+    def test_concurrent_session_settings_versus_end_time_prevents_overlap(self):
+        """Race session_duration=70 against end_time=08:50 on a 08:00-09:00 shift; only one may succeed."""
+        dept = Department.objects.create(name='Ops')
+        hr_user = User.objects.create_user(
+            email='timing-race-hr@example.com',
+            password='Str0ng!Passphrase#2026',
+            role=User.Role.HR,
+            must_change_password=False,
+        )
+        manager = User.objects.create_user(
+            email='timing-race-mgr@example.com',
+            password='Str0ng!Passphrase#2026',
+            role=User.Role.SHIFT_MANAGER,
+            must_change_password=False,
+        )
+        shift = Shift.objects.create(
+            name='Short',
+            department=dept,
+            manager=manager,
+            start_time='08:00:00',
+            end_time='09:00:00',
+            working_days=[1, 2, 3, 4, 5],
+            grace_period=10,
+            check_in_opens_before=15,
+            check_out_opens_after=0,
+            session_duration=30,
+        )
+
+        settings_url = reverse('shifts-session-settings', kwargs={'pk': shift.pk})
+        detail_url = reverse('shifts-detail', kwargs={'pk': shift.pk})
+
+        barrier = threading.Barrier(2)
+        outcomes: dict[str, int] = {}
+        outcomes_lock = threading.Lock()
+
+        def run_settings():
+            """Patch session_duration to 70 minutes concurrently after hitting the barrier."""
+            close_old_connections()
+            client = APIClient()
+            client.force_authenticate(user=hr_user)
+            try:
+                barrier.wait(timeout=5)
+                res = client.patch(settings_url, {'session_duration': 70}, format='json')
+                with outcomes_lock:
+                    outcomes['settings'] = res.status_code
+            finally:
+                connection.close()
+
+        def run_detail():
+            """Patch end_time to 08:50 concurrently after hitting the barrier."""
+            close_old_connections()
+            client = APIClient()
+            client.force_authenticate(user=hr_user)
+            try:
+                barrier.wait(timeout=5)
+                res = client.patch(detail_url, {'end_time': '08:50:00'}, format='json')
+                with outcomes_lock:
+                    outcomes['detail'] = res.status_code
+            finally:
+                connection.close()
+
+        t1 = threading.Thread(target=run_settings)
+        t2 = threading.Thread(target=run_detail)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        self.assertIn(
+            (outcomes['settings'], outcomes['detail']),
+            (
+                (status.HTTP_200_OK, status.HTTP_400_BAD_REQUEST),
+                (status.HTTP_400_BAD_REQUEST, status.HTTP_200_OK),
+            ),
+        )
+        shift.refresh_from_db()
+        validate_shift_timing(
+            start_time=shift.start_time,
+            end_time=shift.end_time,
+            working_days=shift.working_days,
+            grace_period=shift.grace_period,
+            check_in_opens_before=shift.check_in_opens_before,
+            check_out_opens_after=shift.check_out_opens_after,
+            session_duration=shift.session_duration,
+        )
