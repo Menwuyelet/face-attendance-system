@@ -357,7 +357,7 @@ def open_session(session_id, now: datetime | None = None) -> bool:
     """Lock session and transition scheduled -> open if due and not yet past close_time."""
     current = now or timezone.now()
     with transaction.atomic():
-        session = Session.objects.select_for_update().filter(pk=session_id).first()
+        session = Session.objects.select_for_update(of=('self',)).order_by().filter(pk=session_id).first()
         if (
             session is None
             or session.status != Session.Status.SCHEDULED
@@ -390,7 +390,7 @@ def close_session(session_id, now: datetime | None = None, *, enqueue_absences=N
     """
     current = now or timezone.now()
     with transaction.atomic():
-        session = Session.objects.select_for_update().filter(pk=session_id).first()
+        session = Session.objects.select_for_update(of=('self',)).order_by().filter(pk=session_id).first()
         if (
             session is None
             or session.status != Session.Status.OPEN
@@ -433,7 +433,7 @@ def mark_session_missed(session_id, now: datetime | None = None) -> bool:
     """Lock session and send a never-opened past-due session to pending_review without absences."""
     current = now or timezone.now()
     with transaction.atomic():
-        session = Session.objects.select_for_update().filter(pk=session_id).first()
+        session = Session.objects.select_for_update(of=('self',)).order_by().filter(pk=session_id).first()
         if (
             session is None
             or session.status != Session.Status.SCHEDULED
@@ -492,7 +492,7 @@ def process_check_in_absences(session_id, now: datetime | None = None) -> int:
                 .filter(id__in=candidate_employee_ids)
                 .order_by('id')
             }
-            session = Session.objects.select_for_update().filter(pk=session_id).first()
+            session = Session.objects.select_for_update(of=('self',)).order_by().filter(pk=session_id).first()
             if (
                 session is None
                 or session.type != Session.Type.IN
@@ -563,7 +563,7 @@ def finalize_session(session_id, now: datetime | None = None) -> bool:
     current = now or timezone.now()
     cutoff = current - timedelta(hours=48)
     with transaction.atomic():
-        session = Session.objects.select_for_update().filter(pk=session_id).first()
+        session = Session.objects.select_for_update(of=('self',)).order_by().filter(pk=session_id).first()
         if (
             session is None
             or session.status != Session.Status.PENDING_REVIEW

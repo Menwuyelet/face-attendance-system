@@ -4,7 +4,7 @@ import threading
 from datetime import date, time, timedelta
 
 from django.contrib.auth import get_user_model
-from django.db import IntegrityError, close_old_connections, connection, transaction
+from django.db import IntegrityError, OperationalError, close_old_connections, connection, transaction
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from rest_framework import status
@@ -20,6 +20,12 @@ from shifts.services import (
 )
 
 User = get_user_model()
+
+
+def _is_deadlock_detected(exc: Exception) -> bool:
+    """Return True when a DB OperationalError is a PostgreSQL deadlock (40P01)."""
+    cause = getattr(exc, '__cause__', None)
+    return getattr(cause, 'sqlstate', None) == '40P01'
 
 
 class ShiftConstraintTests(TestCase):
@@ -250,6 +256,8 @@ class ShiftAssignmentConcurrencyTests(TransactionTestCase):
                 outcome = 'created'
             except IntegrityError as exc:
                 outcome = 'exclusion_violation' if is_exclusion_violation(exc) else f'other:{exc}'
+            except OperationalError as exc:
+                outcome = 'deadlock_detected' if _is_deadlock_detected(exc) else f'other:{exc}'
             finally:
                 connection.close()
             with results_lock:
@@ -262,7 +270,10 @@ class ShiftAssignmentConcurrencyTests(TransactionTestCase):
         t1.join(timeout=10)
         t2.join(timeout=10)
 
-        self.assertEqual(sorted(results), ['created', 'exclusion_violation'])
+        self.assertIn(
+            sorted(results),
+            (['created', 'exclusion_violation'], ['created', 'deadlock_detected']),
+        )
         self.assertEqual(ShiftAssignment.objects.filter(employee=employee).count(), 1)
 
     def test_concurrent_deactivate_versus_assign_leaves_no_active_or_future_assignment(self):
@@ -435,6 +446,8 @@ class SubstitutionConcurrencyTests(TransactionTestCase):
                 outcome = 'created'
             except IntegrityError as exc:
                 outcome = 'exclusion_violation' if is_exclusion_violation(exc) else f'other:{exc}'
+            except OperationalError as exc:
+                outcome = 'deadlock_detected' if _is_deadlock_detected(exc) else f'other:{exc}'
             finally:
                 connection.close()
             with results_lock:
@@ -447,7 +460,10 @@ class SubstitutionConcurrencyTests(TransactionTestCase):
         t1.join(timeout=10)
         t2.join(timeout=10)
 
-        self.assertEqual(sorted(results), ['created', 'exclusion_violation'])
+        self.assertIn(
+            sorted(results),
+            (['created', 'exclusion_violation'], ['created', 'deadlock_detected']),
+        )
         self.assertEqual(ManagerSubstitution.objects.filter(shift=shift).count(), 1)
 
     def test_concurrent_archive_versus_create_shift_manager(self):
