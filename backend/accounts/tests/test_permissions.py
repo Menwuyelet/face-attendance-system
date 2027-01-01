@@ -13,7 +13,7 @@ from devices.permissions import IsAuthenticatedDevice
 
 OPEN_ROUTES = {'auth-login', 'auth-refresh', 'auth-logout', 'auth-change-password'}
 # Device-only endpoints use DeviceAuthentication + IsAuthenticatedDevice instead of user auth.
-DEVICE_ROUTES: set[str] = set()
+DEVICE_ROUTES: set[str] = {'scans-submit'}
 
 
 def api_routes(patterns, prefix=''):

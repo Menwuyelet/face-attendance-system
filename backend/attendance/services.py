@@ -1,5 +1,6 @@
 """Domain services for session scheduling, lifecycle transitions, and absence processing."""
 
+import logging
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 from zoneinfo import ZoneInfo
 
@@ -10,10 +11,13 @@ from django.utils import timezone
 
 from accounts.models import Employee, User
 from audit.services import log_audit
+from biometrics.models import Biometrics
 from leaves.models import Leave
 from shifts.models import ManagerSubstitution, Shift, ShiftAssignment
 
 from .models import Record, Session
+
+logger = logging.getLogger(__name__)
 
 
 class LeaveSessionLockedError(Exception):
@@ -24,6 +28,97 @@ def org_date(moment: datetime) -> date:
     """Return the calendar date of moment in the configured organization time zone."""
     tz = ZoneInfo(settings.ORG_TIME_ZONE)
     return moment.astimezone(tz).date()
+
+
+def format_org_timestamp(moment: datetime) -> str:
+    """Format a UTC timestamp as an ISO-8601 string in ORG_TIME_ZONE."""
+    return moment.astimezone(ZoneInfo(settings.ORG_TIME_ZONE)).isoformat()
+
+
+def get_open_sessions_for_employee(department_id, employee_id) -> list[Session]:
+    """Return open sessions in department_id whose shift covers employee_id on session.date."""
+    open_sessions = list(
+        Session.objects.select_related('shift')
+        .filter(shift__department_id=department_id, status=Session.Status.OPEN)
+        .order_by('opening_time', 'id')
+    )
+    matched: list[Session] = []
+    for session in open_sessions:
+        assigned = (
+            ShiftAssignment.objects.filter(
+                employee_id=employee_id,
+                shift_id=session.shift_id,
+                start_date__lte=session.date,
+            )
+            .filter(Q(end_date__isnull=True) | Q(end_date__gte=session.date))
+            .exists()
+        )
+        if assigned:
+            matched.append(session)
+    return matched
+
+
+def build_scan_candidates(open_sessions: list[Session]) -> dict:
+    """Map eligible active enrolled employee_id -> list of open Session rows they belong to."""
+    candidate_sessions: dict = {}
+    for session in open_sessions:
+        assignments = (
+            ShiftAssignment.objects.select_related('employee')
+            .filter(shift_id=session.shift_id, start_date__lte=session.date)
+            .filter(Q(end_date__isnull=True) | Q(end_date__gte=session.date))
+        )
+        for assignment in assignments:
+            employee = assignment.employee
+            if employee.deactivated_at is not None and org_date(employee.deactivated_at) <= session.date:
+                continue
+            candidate_sessions.setdefault(employee.id, []).append(session)
+
+    if not candidate_sessions:
+        return {}
+
+    enrolled_ids = set(
+        Biometrics.objects.filter(employee_id__in=candidate_sessions.keys())
+        .values_list('employee_id', flat=True)
+    )
+    return {emp_id: sessions for emp_id, sessions in candidate_sessions.items() if emp_id in enrolled_ids}
+
+
+def match_probe_embedding(
+    probe_embedding,
+    candidate_employee_ids,
+    face_service,
+    *,
+    threshold: float,
+    min_gap: float,
+):
+    """Return the matched employee_id if best score >= threshold and clears second-best by min_gap."""
+    biometrics_rows = Biometrics.objects.filter(employee_id__in=candidate_employee_ids).only(
+        'employee_id', 'encrypted_data'
+    )
+    scores: list[tuple[float, object]] = []
+    for row in biometrics_rows:
+        try:
+            stored_embedding = face_service.decrypt_embedding(bytes(row.encrypted_data))
+            _, similarity = face_service.match(probe_embedding, stored_embedding, threshold=threshold)
+        except Exception as exc:
+            logger.warning(
+                'Skipping biometric candidate %s during scan match (%s).',
+                row.employee_id,
+                type(exc).__name__,
+            )
+            continue
+        scores.append((float(similarity), row.employee_id))
+
+    if not scores:
+        return None
+
+    scores.sort(key=lambda item: item[0], reverse=True)
+    best_score, best_employee_id = scores[0]
+    if best_score < threshold:
+        return None
+    if len(scores) >= 2 and (best_score - scores[1][0]) < min_gap:
+        return None
+    return best_employee_id
 
 
 def calculate_session_windows(

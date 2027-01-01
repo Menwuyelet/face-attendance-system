@@ -3,20 +3,34 @@
 import uuid
 from datetime import date, timedelta
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
 from accounts.models import Employee, User
 from accounts.permissions import IsHR, PasswordChangeNotRequired
 from audit.services import log_audit
+from biometrics.services import (
+    BiometricConfigError,
+    ImageTooLargeError,
+    InvalidImageError,
+    get_face_service,
+    validate_and_read_image,
+)
+from biometrics.views import BiometricServiceUnavailableError, PayloadTooLargeError
 from core.pagination import StandardPageNumberPagination
+from devices.authentication import DeviceAuthentication
+from devices.models import Device
+from devices.permissions import IsAuthenticatedDevice
 from leaves.models import Leave
 from shifts.models import Shift, ShiftAssignment
 from shifts.permissions import IsShiftManager
@@ -34,12 +48,16 @@ from .serializers import (
 )
 from .services import (
     annotate_records,
+    build_scan_candidates,
     calculate_check_in_status,
     calculate_session_windows,
     event_snapshot,
     filter_records_for_manager,
     filter_sessions_for_manager,
+    format_org_timestamp,
+    get_open_sessions_for_employee,
     is_check_in_session_missed,
+    match_probe_embedding,
     org_date,
     record_snapshot,
     session_overlaps_sibling,
@@ -756,3 +774,222 @@ class RecordDetailView(APIView):
             Record.objects.select_related('shift', 'employee').filter(pk=record.pk)
         ).get()
         return Response(RecordSerializer(annotated_record).data, status=status.HTTP_200_OK)
+
+
+class DeviceScanRateThrottle(SimpleRateThrottle):
+    """Rate-limit face scans per authenticated device ID."""
+
+    scope = 'scan'
+
+    def get_cache_key(self, request, view):
+        """Return a cache key scoped strictly to the authenticated Device UUID."""
+        if not isinstance(request.auth, Device):
+            return None
+        return self.cache_format % {'scope': self.scope, 'ident': str(request.auth.id)}
+
+
+class ScanSubmitView(APIView):
+    """Device-only endpoint accepting a face capture and recording check-in or check-out."""
+
+    authentication_classes = [DeviceAuthentication]
+    permission_classes = [IsAuthenticatedDevice]
+    throttle_classes = [DeviceScanRateThrottle]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def _build_flags(self, *, on_leave: bool, record: Record) -> list[str]:
+        """Build response flags matching API contract (on_leave, incomplete)."""
+        flags: list[str] = []
+        if on_leave:
+            flags.append('on_leave')
+        if record.is_incomplete:
+            flags.append('incomplete')
+        return flags
+
+    def _multiple_sessions_response(self) -> Response:
+        """Return 409 notifying the tablet to request manual manager handling."""
+        return Response(
+            {
+                'detail': 'multiple_open_sessions',
+                'message': 'Multiple open sessions apply; please ask your shift manager to record this manually.',
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    def post(self, request):
+        """Match an uploaded face capture against open sessions in the device's department."""
+        device: Device = request.auth
+        open_sessions = list(
+            Session.objects.select_related('shift')
+            .filter(shift__department_id=device.department_id, status=Session.Status.OPEN)
+            .order_by('opening_time', 'id')
+        )
+        if not open_sessions:
+            return Response({'detail': 'no_open_session'}, status=status.HTTP_409_CONFLICT)
+
+        image_file = request.FILES.get('image')
+        if image_file is None:
+            raise ValidationError({'image': 'An image file is required.'})
+
+        try:
+            image_bytes = validate_and_read_image(image_file)
+            face_service = get_face_service()
+        except ImageTooLargeError as exc:
+            raise PayloadTooLargeError(str(exc)) from exc
+        except InvalidImageError as exc:
+            raise ValidationError({'image': str(exc)}) from exc
+        except BiometricConfigError as exc:
+            raise BiometricServiceUnavailableError(str(exc)) from exc
+
+        probe_embedding, face_count = face_service.extract_embedding_with_count(image_bytes)
+        if face_count == 0 or probe_embedding is None:
+            return Response({'detail': 'no_face'}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        if face_count > 1:
+            return Response({'detail': 'multiple_faces'}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+        candidates = build_scan_candidates(open_sessions)
+        if not candidates:
+            return Response({'detail': 'not_recognized'}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+        matched_employee_id = match_probe_embedding(
+            probe_embedding,
+            candidates.keys(),
+            face_service,
+            threshold=settings.FACE_MATCH_THRESHOLD,
+            min_gap=settings.FACE_MATCH_MIN_GAP,
+        )
+        if matched_employee_id is None:
+            return Response({'detail': 'not_recognized'}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+        matched_sessions = candidates[matched_employee_id]
+        if len(matched_sessions) > 1:
+            return self._multiple_sessions_response()
+        target_session = matched_sessions[0]
+        now = timezone.now()
+
+        with transaction.atomic():
+            # Global lock order: employee -> shift -> session -> record.
+            employee = Employee.objects.select_for_update().filter(pk=matched_employee_id).first()
+            shift = Shift.objects.select_for_update(of=('self',)).order_by().filter(pk=target_session.shift_id).first()
+            session = Session.objects.select_for_update(of=('self',)).order_by().filter(pk=target_session.pk).first()
+
+            if employee is None or shift is None or session is None:
+                return Response({'detail': 'not_recognized'}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+            if session.status != Session.Status.OPEN:
+                return Response({'detail': 'no_open_session'}, status=status.HTTP_409_CONFLICT)
+            if employee.deactivated_at is not None and org_date(employee.deactivated_at) <= session.date:
+                return Response({'detail': 'not_recognized'}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+
+            current_open_sessions = get_open_sessions_for_employee(device.department_id, employee.id)
+            if len(current_open_sessions) > 1:
+                return self._multiple_sessions_response()
+            if not current_open_sessions or current_open_sessions[0].pk != session.pk:
+                return Response({'detail': 'no_open_session'}, status=status.HTTP_409_CONFLICT)
+
+            record = (
+                Record.objects.select_for_update(of=('self',))
+                .order_by()
+                .filter(employee=employee, shift=shift, date=session.date)
+                .first()
+            )
+            on_leave = Leave.objects.filter(
+                employee=employee,
+                start_date__lte=session.date,
+                end_date__gte=session.date,
+            ).exists()
+
+            if session.type == Session.Type.IN:
+                if record is not None and record.check_in_at is not None:
+                    return Response(
+                        {
+                            'result': 'already_recorded',
+                            'employee_name': f'{employee.name} {employee.last_name}',
+                            'type': session.type,
+                            'time': format_org_timestamp(record.check_in_at),
+                            'flags': self._build_flags(on_leave=on_leave, record=record),
+                        },
+                        status=status.HTTP_200_OK,
+                    )
+                if record is not None and record.check_out_at is not None and now >= record.check_out_at:
+                    return Response(
+                        {'detail': 'check_in_after_check_out'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                new_status = calculate_check_in_status(shift, session.date, now)
+                if record is None:
+                    record = Record.objects.create(
+                        shift=shift,
+                        date=session.date,
+                        employee=employee,
+                        status=new_status,
+                        check_in_at=now,
+                    )
+                else:
+                    record.check_in_at = now
+                    record.status = new_status
+                    record.save(update_fields=['check_in_at', 'status'])
+                recorded_time = now
+            else:
+                if record is not None and record.check_out_at is not None:
+                    return Response(
+                        {
+                            'result': 'already_recorded',
+                            'employee_name': f'{employee.name} {employee.last_name}',
+                            'type': session.type,
+                            'time': format_org_timestamp(record.check_out_at),
+                            'flags': self._build_flags(on_leave=on_leave, record=record),
+                        },
+                        status=status.HTTP_200_OK,
+                    )
+                if record is not None and record.check_in_at is not None and now <= record.check_in_at:
+                    return Response(
+                        {'detail': 'check_out_before_check_in'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                if record is None:
+                    in_session = Session.objects.filter(
+                        shift=shift,
+                        date=session.date,
+                        type=Session.Type.IN,
+                    ).first()
+                    if on_leave:
+                        new_status = Record.Status.ON_LEAVE
+                    elif is_check_in_session_missed(in_session, now):
+                        new_status = Record.Status.PRESENT
+                    else:
+                        new_status = Record.Status.ABSENT
+                    record = Record.objects.create(
+                        shift=shift,
+                        date=session.date,
+                        employee=employee,
+                        status=new_status,
+                        check_out_at=now,
+                    )
+                else:
+                    record.check_out_at = now
+                    record.save(update_fields=['check_out_at'])
+                recorded_time = now
+
+            AttendanceEvent.objects.create(
+                session=session,
+                employee=employee,
+                type=session.type,
+                method=AttendanceEvent.Method.FACE,
+                device=device,
+                created_by=None,
+                occurred_at=now,
+                received_at=now,
+                reason=None,
+            )
+
+        return Response(
+            {
+                'result': 'recorded',
+                'employee_name': f'{employee.name} {employee.last_name}',
+                'type': session.type,
+                'time': format_org_timestamp(recorded_time),
+                'flags': self._build_flags(on_leave=on_leave, record=record),
+            },
+            status=status.HTTP_200_OK,
+        )

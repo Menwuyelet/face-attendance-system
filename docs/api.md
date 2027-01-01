@@ -135,18 +135,19 @@ Success, 200:
 }
 ```
 
-`result` is `recorded` or `already_recorded`. The first scan in a session counts.
+`result` is `recorded` or `already_recorded` (a repeat scan returns the first recorded `time` without appending another event). `time` is formatted in `ORG_TIME_ZONE`. The first scan in a session counts.
 
 | Status | When |
 |---|---|
-| 400 | Missing or unreadable image |
+| 400 | Missing, invalid, oversized-dimension, or unreadable image |
 | 401 | Unknown or revoked device key |
-| 409 | `no_open_session` |
-| 413 | Image too large |
-| 422 | `no_face`, `multiple_faces`, or `not_recognized` |
-| 429 | Too many requests |
+| 409 | `no_open_session`, or `multiple_open_sessions` (notify the user to ask their shift manager to record it manually) |
+| 413 | Image too large (> 5 MB) |
+| 422 | `no_face`, `multiple_faces`, or `not_recognized` (including zero eligible enrolled employees, below threshold, or insufficient gap to second-best match) |
+| 429 | Too many requests (per-device limit via `SCAN_RATE_LIMIT`) |
+| 503 | Biometric encryption service is not configured |
 
-Matching covers employees in all open sessions of the device's department. The matched employee's shift selects the session. Possible `flags` include `on_leave` (a check-in while on leave sets `present` or `late` and derives the conflict from `leave`; a check-out with no check-in leaves `on_leave` unchanged) and `incomplete` (a check-out with no check-in keeps `status` as `absent` or `on_leave`—or creates the record as `present`, flagged `incomplete`, not `absent`, when the check-in session was missed with `opened_at` empty; a record is incomplete only when exactly one of `check_in_at` and `check_out_at` is set).
+Matching covers active, enrolled employees assigned to all open sessions of the device's department. The matched employee's shift selects the session. Possible `flags` are `on_leave` (a check-in while on leave sets `present` or `late` and derives the conflict from `leave`; a check-out with no check-in leaves `on_leave` unchanged) and `incomplete` (a check-out with no check-in keeps `status` as `absent` or `on_leave`—or creates the record as `present`, flagged `incomplete`, not `absent`, when the check-in session was missed with `opened_at` empty; a record is incomplete only when exactly one of `check_in_at` and `check_out_at` is set).
 
 ### 5.2 Approve a session
 

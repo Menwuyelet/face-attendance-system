@@ -72,6 +72,28 @@ def _get_int(name: str, default: int, *, min_value: int = 1) -> int:
     return value
 
 
+def _get_float(
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    """Read a bounded float environment variable, raising ImproperlyConfigured on bad input."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ImproperlyConfigured(f'Environment variable {name} must be a number.') from exc
+    if min_value is not None and value < min_value:
+        raise ImproperlyConfigured(f'Environment variable {name} must be >= {min_value}.')
+    if max_value is not None and value > max_value:
+        raise ImproperlyConfigured(f'Environment variable {name} must be <= {max_value}.')
+    return value
+
+
 _load_dotenv(BASE_DIR.parent / '.env')
 
 
@@ -194,6 +216,7 @@ REST_FRAMEWORK = {
     ),
     'DEFAULT_THROTTLE_RATES': {
         'login': _get_env('LOGIN_RATE_LIMIT', '5/minute'),
+        'scan': _get_env('SCAN_RATE_LIMIT', '120/minute'),
     },
     'NUM_PROXIES': _get_int('NUM_PROXIES', 0, min_value=0),
 }
@@ -239,6 +262,8 @@ BIOMETRIC_SECRET_KEY = _get_env('BIOMETRIC_SECRET_KEY', '')
 FACE_CTX_ID = _get_int('FACE_CTX_ID', -1, min_value=-1)
 FACE_MODEL_NAME = _get_env('FACE_MODEL_NAME', 'buffalo_l')
 FACE_DET_SIZE = _get_int('FACE_DET_SIZE', 640, min_value=1)
+FACE_MATCH_THRESHOLD = _get_float('FACE_MATCH_THRESHOLD', 0.6, min_value=0.0, max_value=1.0)
+FACE_MATCH_MIN_GAP = _get_float('FACE_MATCH_MIN_GAP', 0.1, min_value=0.0, max_value=1.0)
 
 USE_I18N = True
 

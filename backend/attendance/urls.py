@@ -11,6 +11,7 @@ from .views import (
     SessionListCreateView,
     SessionManualEntryView,
     SessionOpenView,
+    ScanSubmitView,
 )
 
 urlpatterns = [
@@ -22,4 +23,5 @@ urlpatterns = [
     path('sessions/<uuid:pk>/manual-entries/', SessionManualEntryView.as_view(), name='sessions-manual-entries'),
     path('records/', RecordListView.as_view(), name='records-list'),
     path('records/<uuid:pk>/', RecordDetailView.as_view(), name='records-detail'),
+    path('scans/', ScanSubmitView.as_view(), name='scans-submit'),
 ]
